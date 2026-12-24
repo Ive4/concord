@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::net::IpAddr;
 #[cfg(test)]
 use std::path::Path;
 use std::pin::Pin;
@@ -680,6 +681,20 @@ impl Mesh {
 
     pub fn watch(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
+    }
+
+    pub fn tun_routes(&self) -> Vec<(IpAddr, u8)> {
+        let mut routes: Vec<(IpAddr, u8)> = self
+            .inner
+            .active
+            .load()
+            .accounts
+            .iter()
+            .flat_map(|acc| acc.slot.tun_routes())
+            .collect();
+        routes.sort_unstable();
+        routes.dedup();
+        routes
     }
 
     pub fn error(&self) -> Option<String> {

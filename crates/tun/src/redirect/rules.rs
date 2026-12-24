@@ -8,8 +8,8 @@ use std::net::{IpAddr, SocketAddr};
 use concord_common::cidr::IpCidrSet;
 
 use super::{AddressSets, Marks};
-use crate::options::{IdRange, TunOptions};
-use crate::route::{Family, Os, auto_route_ranges, excluded_uids};
+use crate::options::{IdRange, Prefix, TunOptions};
+use crate::route::{Family, Os, auto_route_ranges, excluded_uids, extra_route_ranges};
 
 pub(crate) const TABLE: &str = "concord";
 
@@ -124,7 +124,7 @@ pub(crate) fn local_set(family: Family) -> &'static str {
     }
 }
 
-fn routed_set(family: Family) -> &'static str {
+pub(crate) fn routed_set(family: Family) -> &'static str {
     match family {
         Family::V4 => "inet4_routed_address",
         Family::V6 => "inet6_routed_address",
@@ -196,6 +196,17 @@ pub(crate) fn local_addresses(
     IpCidrSet::from_ranges(set.v4_ranges().to_vec(), set.v6_ranges().to_vec())
 }
 
+pub(crate) fn routed_addresses(options: &TunOptions, extra: &[Prefix]) -> IpCidrSet {
+    let mut routed = IpCidrSet::default();
+    for prefix in auto_route_ranges(options, Os::Linux)
+        .into_iter()
+        .chain(extra_route_ranges(Os::Linux, options, extra))
+    {
+        routed.add_prefix(prefix.addr(), prefix.len());
+    }
+    IpCidrSet::from_ranges(routed.v4_ranges().to_vec(), routed.v6_ranges().to_vec())
+}
+
 pub(crate) struct Inputs<'a> {
     pub options: &'a TunOptions,
     /// Set where connections are told apart by firewall mark, and not by their route.
@@ -204,6 +215,7 @@ pub(crate) struct Inputs<'a> {
     pub port: u16,
     pub local: &'a IpCidrSet,
     pub sets: &'a AddressSets,
+    pub extra_routes: &'a [Prefix],
     /// The destinations `dns-hijack` names, and none where nothing answers DNS.
     pub hijack: &'a [SocketAddr],
 }
@@ -273,14 +285,11 @@ impl Inputs<'_> {
                 kind: SetKind::Addresses(family, ranges),
             });
         };
-        let mut routed = IpCidrSet::default();
-        if self.narrowed() {
-            for prefix in auto_route_ranges(self.options, Os::Linux) {
-                routed.add_prefix(prefix.addr(), prefix.len());
-            }
-            routed =
-                IpCidrSet::from_ranges(routed.v4_ranges().to_vec(), routed.v6_ranges().to_vec());
-        }
+        let routed = if self.narrowed() {
+            routed_addresses(self.options, self.extra_routes)
+        } else {
+            IpCidrSet::default()
+        };
         for family in FAMILIES {
             addresses(local_set(family), family, ranges_of(self.local, family));
             if self.narrowed() {
@@ -676,6 +685,7 @@ mod tests {
             port: 4321,
             local: &IpCidrSet::default(),
             sets,
+            extra_routes: &[],
             hijack,
         })
     }
@@ -1089,6 +1099,40 @@ mod tests {
         );
         let plain = build(&options(), &AddressSets::default());
         assert!(!plain.sets.iter().any(|s| s.name.contains("routed")));
+    }
+
+    #[test]
+    fn narrowed_routed_set_includes_uncovered_extra_routes() {
+        let mut o = options();
+        o.route_exclude_address = vec![Prefix::parse("10.0.0.0/8").unwrap()];
+        let extra = [Prefix::parse("10.10.0.0/16").unwrap()];
+        let set = ruleset(&Inputs {
+            options: &o,
+            marks: None,
+            device: "tun9",
+            port: 4321,
+            local: &IpCidrSet::default(),
+            sets: &AddressSets::default(),
+            extra_routes: &extra,
+            hijack: &[],
+        });
+        let Some(Set {
+            kind: SetKind::Addresses(Family::V4, ranges),
+            ..
+        }) = set.sets.iter().find(|s| s.name == "inet4_routed_address")
+        else {
+            panic!("missing inet4_routed_address set");
+        };
+        let ip_bits = |text: &str| crate::options::to_bits(text.parse().unwrap());
+        let holds = |text: &str| {
+            let value = ip_bits(text);
+            ranges
+                .iter()
+                .any(|&(start, end)| (start..=end).contains(&value))
+        };
+        assert!(holds("10.10.0.5"));
+        assert!(!holds("10.20.0.5"));
+        assert!(holds("8.8.8.8"));
     }
 
     #[test]

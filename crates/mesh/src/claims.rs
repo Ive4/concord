@@ -4,7 +4,7 @@
 //! an address of another peer, or one inside a subnet route the node accepted.
 
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use concord_common::addr::unmap;
@@ -25,6 +25,7 @@ pub struct Claims {
     peers: HashMap<IpAddr, Arc<str>>,
     own: Vec<IpAddr>,
     routes: Vec<Route>,
+    tun_routes: Vec<(IpAddr, u8)>,
     left_out: Vec<LeftOut>,
 }
 
@@ -76,6 +77,45 @@ impl Route {
     fn overlaps(&self, net: IpAddr, bits: u8) -> bool {
         same_net(self.net, net, self.bits.min(bits))
     }
+}
+
+fn collect_tun_routes(
+    routes: &[Route],
+    peers: &HashMap<IpAddr, Arc<str>>,
+    own: &[IpAddr],
+    links: &[(IpAddr, u8)],
+) -> Vec<(IpAddr, u8)> {
+    let mut out: Vec<(IpAddr, u8)> = routes.iter().map(|route| (route.net, route.bits)).collect();
+    let ula = (
+        IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0)),
+        48u8,
+    );
+    let ula_clear = !links
+        .iter()
+        .any(|(a, b)| same_net(ula.0, *a, ula.1.min(*b)));
+    let mut has_ula_peer = false;
+    for &ip in peers.keys() {
+        if own.contains(&ip) {
+            continue;
+        }
+        if ula_clear && same_net(ula.0, ip, ula.1) {
+            has_ula_peer = true;
+            continue;
+        }
+        if links.iter().any(|(a, b)| same_net(*a, ip, *b)) {
+            continue;
+        }
+        if routes.iter().any(|route| route.holds(ip)) {
+            continue;
+        }
+        out.push((ip, if ip.is_ipv4() { 32 } else { 128 }));
+    }
+    if has_ula_peer {
+        out.push(ula);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn canonical(name: &str) -> String {
@@ -168,6 +208,7 @@ impl Claims {
             }
         }
         routes.sort_by_key(|route| std::cmp::Reverse(route.bits));
+        let tun_routes = collect_tun_routes(&routes, &peers, &own_addrs, &links);
         Claims {
             local,
             forwarded,
@@ -177,6 +218,7 @@ impl Claims {
             peers,
             own: own_addrs,
             routes,
+            tun_routes,
             left_out,
         }
     }
@@ -258,6 +300,10 @@ impl Claims {
 
     pub fn suffixes(&self) -> &[String] {
         &self.suffixes
+    }
+
+    pub fn tun_routes(&self) -> &[(IpAddr, u8)] {
+        &self.tun_routes
     }
 
     pub fn left_out(&self) -> &[LeftOut] {
@@ -497,6 +543,45 @@ mod tests {
             let claims = Claims::new(&digest, &[]);
             assert!(!claims.name("phone.tail.example") && claims.addr(ip("100.64.0.2")).is_none());
             assert!(!claims.has_subnets());
+            assert!(claims.tun_routes().is_empty());
         }
+    }
+
+    #[test]
+    fn tun_routes_include_accepted_subnets_and_non_overlapping_peers() {
+        let mut digest = digest();
+        digest.peers[0].addrs.push(ip("fd7a:115c:a1e0::1"));
+        digest.peers[1].addrs.push(ip("fd7a:115c:a1e0::2"));
+        digest.peers[1].routes.push("100.64.0.2/32".into());
+        let claims = Claims::new(&digest, &[(ip("192.168.1.20"), 24)]);
+        assert_eq!(
+            claims.tun_routes(),
+            &[
+                (ip("10.1.0.0"), 16),
+                (ip("10.1.2.0"), 24),
+                (ip("100.64.0.2"), 32),
+                (ip("100.64.0.3"), 32),
+                (ip("fd00:1::"), 64),
+                (ip("fd7a::2"), 128),
+                (ip("fd7a:115c:a1e0::"), 48),
+            ]
+        );
+
+        let overlapping = Claims::new(&digest, &[(ip("fd7a:115c:a1e0::1"), 128)]);
+        assert!(
+            overlapping
+                .tun_routes()
+                .contains(&(ip("fd7a:115c:a1e0::2"), 128))
+        );
+        assert!(
+            !overlapping
+                .tun_routes()
+                .contains(&(ip("fd7a:115c:a1e0::1"), 128))
+        );
+        assert!(
+            !overlapping
+                .tun_routes()
+                .contains(&(ip("fd7a:115c:a1e0::"), 48))
+        );
     }
 }

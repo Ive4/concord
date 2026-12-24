@@ -187,6 +187,44 @@ pub(crate) fn auto_route_ranges(options: &TunOptions, os: Os) -> Vec<Prefix> {
     out
 }
 
+pub(crate) fn extra_route_ranges(os: Os, options: &TunOptions, extra: &[Prefix]) -> Vec<Prefix> {
+    if !options.auto_route || os == Os::Other || extra.is_empty() {
+        return Vec::new();
+    }
+    let carried: Vec<Prefix> = extra
+        .iter()
+        .copied()
+        .filter(|prefix| {
+            prefix.len() > 0
+                && if prefix.is_ipv4() {
+                    !options.inet4_address.is_empty()
+                } else {
+                    !options.inet6_address.is_empty()
+                }
+        })
+        .collect();
+    if carried.is_empty() {
+        return Vec::new();
+    }
+    let mut excluded = auto_route_ranges(options, os);
+    for text in [
+        "0.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+        "::/128",
+        "::1/128",
+        "fe80::/10",
+        "ff00::/8",
+    ] {
+        if let Some(prefix) = Prefix::parse(text) {
+            excluded.push(prefix);
+        }
+    }
+    subtract(&carried, &excluded)
+}
+
 fn id_spans(ranges: &[IdRange]) -> Vec<(u128, u128)> {
     merge(
         ranges
@@ -375,5 +413,51 @@ mod tests {
         assert_eq!(result, ids(&[(0, 999), (2000, USER_END)]));
         let result = excluded_uids(&ids(&[(1000, 1999)]), &ids(&[(1500, 1500)]));
         assert_eq!(result, ids(&[(0, 999), (1500, 1500), (2000, USER_END)]));
+    }
+
+    #[test]
+    fn extra_route_ranges_keep_only_uncovered_routable_prefixes() {
+        let extra = [
+            p("10.10.0.0/16"),
+            p("100.64.0.2/32"),
+            p("fd7a:115c:a1e0::/48"),
+            p("0.0.0.0/0"),
+            p("::/0"),
+            p("127.0.0.0/8"),
+            p("224.0.0.0/4"),
+            p("fe80::/10"),
+        ];
+        assert!(extra_route_ranges(Os::Windows, &tun(true), &extra).is_empty());
+        assert!(extra_route_ranges(Os::MacOs, &tun(true), &extra).is_empty());
+        assert!(extra_route_ranges(Os::Linux, &tun(true), &extra).is_empty());
+
+        let mut excluded = tun(true);
+        excluded.route_exclude_address = vec![p("10.0.0.0/8"), p("fc00::/7")];
+        assert_eq!(
+            texts(&extra_route_ranges(Os::Windows, &excluded, &extra)),
+            ["10.10.0.0/16", "fd7a:115c:a1e0::/48"]
+        );
+        assert_eq!(
+            texts(&extra_route_ranges(Os::MacOs, &excluded, &extra)),
+            ["10.10.0.0/16", "fd7a:115c:a1e0::/48"]
+        );
+        assert_eq!(
+            texts(&extra_route_ranges(Os::Linux, &excluded, &extra)),
+            ["10.10.0.0/16", "fd7a:115c:a1e0::/48"]
+        );
+
+        let mut partial = tun(true);
+        partial.inet6_address.clear();
+        partial.route_exclude_address = vec![p("10.0.0.0/8")];
+        assert_eq!(
+            texts(&extra_route_ranges(
+                Os::Windows,
+                &partial,
+                &[p("10.0.0.0/7"), p("fd7a:115c:a1e0::/48")]
+            )),
+            ["10.0.0.0/8"]
+        );
+        assert!(extra_route_ranges(Os::Windows, &tun(false), &extra).is_empty());
+        assert!(extra_route_ranges(Os::Other, &excluded, &extra).is_empty());
     }
 }

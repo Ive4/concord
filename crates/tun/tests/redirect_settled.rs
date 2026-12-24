@@ -59,6 +59,7 @@ fn a_generation_redirects_as_settled_when_the_host_answers_differently_by_then()
             congestion: Congestion::Cubic,
             exclusion: None,
             address_sets: None,
+            extra_routes: None,
             tasks: Tasks::current(Default::default(), Default::default()),
         };
         let starting = TunRunner::start(&options, DeviceSource::Create, deps);

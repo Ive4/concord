@@ -47,6 +47,13 @@ impl FrozenClaims {
     pub(crate) fn has_subnets(&self) -> bool {
         self.layers.iter().any(|snap| snap.claims.has_subnets())
     }
+
+    pub(crate) fn tun_routes(&self) -> Vec<(IpAddr, u8)> {
+        self.layers
+            .iter()
+            .flat_map(|snap| snap.claims.tun_routes().iter().copied())
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,6 +656,21 @@ impl PublishedView {
                 self.snapshot.claims.has_subnets() || frozen.has_subnets()
             }
             Authority::Frozen(frozen) => frozen.has_subnets(),
+        }
+    }
+
+    pub(crate) fn tun_routes(&self) -> Vec<(IpAddr, u8)> {
+        match &self.authority {
+            Authority::Own if self.claims == ClaimsState::PendingRestart => Vec::new(),
+            Authority::Own => self.snapshot.claims.tun_routes().to_vec(),
+            Authority::Guarded { frozen, .. } => {
+                let mut routes = self.snapshot.claims.tun_routes().to_vec();
+                routes.extend(frozen.tun_routes());
+                routes.sort_unstable();
+                routes.dedup();
+                routes
+            }
+            Authority::Frozen(_) => Vec::new(),
         }
     }
 

@@ -51,6 +51,7 @@ fn start(options: &TunOptions) -> (Starting, Arc<Exclusions>) {
         congestion: Congestion::Cubic,
         exclusion: Some(Arc::clone(&exclusions) as Arc<dyn SelfExclusion>),
         address_sets: None,
+        extra_routes: None,
         tasks: Tasks::current(Default::default(), Default::default()),
     };
     (

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::AddressSets;
 use crate::device::{Device, Keeper, TunDevice};
 use crate::dns::{DnsHijack, DnsMatcher};
-use crate::options::TunOptions;
+use crate::options::{Prefix, TunOptions};
 use crate::redirect::Redirect;
 #[cfg(linux_host)]
 use crate::redirect::{self, AutoRedirect};
@@ -64,6 +64,8 @@ pub struct TunDeps {
     pub exclusion: Option<Arc<dyn SelfExclusion>>,
     /// What the rule providers of the `auto-redirect` route sets hold, as they change.
     pub address_sets: Option<watch::Receiver<AddressSets>>,
+    /// Extra claimed destination prefixes to route dynamically into the TUN.
+    pub extra_routes: Option<watch::Receiver<Vec<Prefix>>>,
     /// Where each generation's task, its stack and its DNS answers run.
     pub tasks: Tasks,
 }
@@ -125,8 +127,8 @@ fn platform_backend(tasks: &Tasks) -> io::Result<BoxedBackend> {
 }
 
 pub(crate) struct Platform {
+    pub os: Os,
     pub device_name: String,
-    #[cfg_attr(not(linux_host), allow(dead_code, reason = "read by auto-redirect"))]
     pub device_index: u32,
     pub backend: BoxedBackend,
     pub plan: Plan,
@@ -245,6 +247,7 @@ async fn open(
     let plan = route::plan(os, options, &iface).map_err(|err| failed(StartStep::Routes, &err))?;
     let backend = platform_backend(tasks).map_err(|err| failed(StartStep::Routes, &err))?;
     let platform = Platform {
+        os,
         device_name: iface.name,
         device_index: iface.index,
         backend,
@@ -328,13 +331,60 @@ impl Drop for Generation {
     }
 }
 
+struct ExtraRouteContext {
+    os: Os,
+    options: TunOptions,
+    iface: IfaceInfo,
+}
+
 /// A generation that started, with what its task keeps to close it.
 struct Live {
     runner: TunRunner,
     generation: Generation,
+    route_context: ExtraRouteContext,
+    extra_routes: Option<watch::Receiver<Vec<Prefix>>>,
     closed: oneshot::Receiver<()>,
     /// Held until the generation is undone.
     undone: oneshot::Sender<()>,
+}
+
+async fn next_extra_routes(rx: &mut Option<watch::Receiver<Vec<Prefix>>>) -> Vec<Prefix> {
+    if let Some(receiver) = rx {
+        if receiver.changed().await.is_ok() {
+            return receiver.borrow_and_update().clone();
+        }
+        *rx = None;
+    }
+    std::future::pending().await
+}
+
+async fn apply_extra_routes(
+    session: &mut RouteSession<BoxedBackend>,
+    ctx: &ExtraRouteContext,
+    raw: &[Prefix],
+) {
+    let desired = route::extra_routes(ctx.os, &ctx.options, &ctx.iface, raw);
+    for failure in session.sync_extra_routes(desired).await {
+        tracing::warn!(%failure, "extra route update failed");
+    }
+}
+
+async fn wait_until_closed(
+    generation: &mut Generation,
+    ctx: &ExtraRouteContext,
+    mut extra_routes: Option<watch::Receiver<Vec<Prefix>>>,
+    mut closed: oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = &mut closed => return,
+            raw = next_extra_routes(&mut extra_routes) => {
+                if let Some(session) = generation.session.as_mut() {
+                    apply_extra_routes(session, ctx, &raw).await;
+                }
+            }
+        }
+    }
 }
 
 /// `starting` owns whatever a start takes, so a failed one has let go of it before the
@@ -343,6 +393,8 @@ async fn run(handoff: Handoff, starting: impl Future<Output = Result<Live, Start
     let Live {
         runner,
         mut generation,
+        route_context,
+        extra_routes,
         closed,
         undone,
     } = match starting.await {
@@ -351,9 +403,51 @@ async fn run(handoff: Handoff, starting: impl Future<Output = Result<Live, Start
     };
     // A runner nobody reads still closes: dropping it drops `close`.
     let _ = handoff.0.send(Ok(runner));
-    let _ = closed.await;
+    wait_until_closed(&mut generation, &route_context, extra_routes, closed).await;
     let _ = generation.close().await;
     drop(undone);
+}
+
+async fn bring_up_routes(
+    generation: &mut Generation,
+    platform: Platform,
+    options: &TunOptions,
+    exclusion: Option<Arc<dyn SelfExclusion>>,
+    extra_routes: &mut Option<watch::Receiver<Vec<Prefix>>>,
+) -> Result<(ExtraRouteContext, Vec<String>), StartError> {
+    let Platform {
+        os,
+        device_name,
+        device_index,
+        backend,
+        plan,
+    } = platform;
+    if let Some(exclusion) = exclusion {
+        exclusion.exclude(&device_name, output_mark(options));
+        generation.exclusion = Some(exclusion);
+    }
+    let session = generation.session.insert(RouteSession::new(backend, plan));
+    let notes = match session.install(generation.exclusion.as_deref()).await {
+        Ok(notes) => notes,
+        Err(err) => {
+            let _ = generation.close().await;
+            let err = io::Error::new(err.source.kind(), err.to_string());
+            return Err(failed(StartStep::Routes, &err));
+        }
+    };
+    let context = ExtraRouteContext {
+        os,
+        options: options.clone(),
+        iface: IfaceInfo {
+            name: device_name,
+            index: device_index,
+        },
+    };
+    if let Some(rx) = extra_routes.as_mut() {
+        let initial = rx.borrow_and_update().clone();
+        apply_extra_routes(session, &context, &initial).await;
+    }
+    Ok((context, notes))
 }
 
 async fn bring_up<D: Device>(
@@ -370,10 +464,13 @@ async fn bring_up<D: Device>(
         exclusion,
         tasks,
         address_sets,
+        mut extra_routes,
         ..
     } = deps;
     #[cfg(not(linux_host))]
     drop(address_sets);
+    #[cfg(linux_host)]
+    let redirect_extra_routes = extra_routes.clone();
     let stats = Arc::new(StackStats::default());
     let stack_options = StackOptions {
         mtu: options.effective_mtu(),
@@ -415,39 +512,26 @@ async fn bring_up<D: Device>(
         return Err(failed(StartStep::Device, &failure));
     }
 
-    let Platform {
-        device_name,
-        #[cfg(linux_host)]
-        device_index,
-        backend,
-        plan,
-        ..
-    } = platform;
-    let output_mark = output_mark(&options);
-    if let Some(exclusion) = exclusion {
-        exclusion.exclude(&device_name, output_mark);
-        generation.exclusion = Some(exclusion);
-    }
-    let session = generation.session.insert(RouteSession::new(backend, plan));
-    let notes = match session.install(generation.exclusion.as_deref()).await {
-        Ok(notes) => notes,
-        Err(err) => {
-            let _ = generation.close().await;
-            let err = io::Error::new(err.source.kind(), err.to_string());
-            return Err(failed(StartStep::Routes, &err));
-        }
-    };
+    let (route_context, notes) = bring_up_routes(
+        &mut generation,
+        platform,
+        &options,
+        exclusion,
+        &mut extra_routes,
+    )
+    .await?;
 
     #[cfg(linux_host)]
     if let Some(redirect_options) = &options.auto_redirect {
         let start = redirect::Start {
             options: &options,
             redirect: redirect_options,
-            device: &device_name,
-            device_index,
+            device: &route_context.iface.name,
+            device_index: route_context.iface.index,
             sink: redirected,
             dns,
             sets: address_sets,
+            extra_routes: redirect_extra_routes,
             tasks: &tasks,
         };
         start_redirect(&mut generation, start).await?;
@@ -456,7 +540,7 @@ async fn bring_up<D: Device>(
     let (close, closed) = oneshot::channel::<()>();
     let (undone, closing) = oneshot::channel();
     let runner = TunRunner {
-        device_name,
+        device_name: route_context.iface.name.clone(),
         stats,
         notes,
         stack_ended,
@@ -466,6 +550,8 @@ async fn bring_up<D: Device>(
     Ok(Live {
         runner,
         generation,
+        route_context,
+        extra_routes,
         closed,
         undone,
     })
@@ -607,7 +693,6 @@ mod tests {
 
     use super::*;
 
-    use crate::options::Prefix;
     use crate::route::fake::{FakeRule, Gate, Recorder, SweepHold, SweepPoint};
     use crate::testing::{FakeDevice, fake_device};
 
@@ -634,6 +719,7 @@ mod tests {
             congestion: Congestion::Cubic,
             exclusion,
             address_sets: None,
+            extra_routes: None,
             tasks: Tasks::current(Default::default(), Default::default()),
         }
     }
@@ -644,6 +730,7 @@ mod tests {
             index: 3,
         };
         Platform {
+            os,
             plan: route::plan(os, options, &iface).unwrap(),
             device_index: iface.index,
             device_name: iface.name,
@@ -1200,6 +1287,7 @@ mod tests {
 
         let released = Arc::new(AtomicUsize::new(0));
         let platform = Platform {
+            os: Os::Linux,
             device_name: "tun0".into(),
             device_index: 3,
             backend: Box::new(Held(Arc::clone(&released))),
@@ -1347,5 +1435,58 @@ mod tests {
         .unwrap();
         assert_eq!(count(&recorder, Op::Add), 0);
         runner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn extra_routes_update_live_and_clean_up_on_stop() {
+        let mut o = options();
+        o.route_exclude_address = vec![Prefix::parse("10.0.0.0/8").unwrap()];
+        let (tx, rx) = watch::channel(vec![
+            Prefix::parse("10.10.0.0/16").unwrap(),
+            Prefix::parse("100.64.0.2/32").unwrap(),
+        ]);
+        let recorder = Recorder::default();
+        let (device, _net) = fake_device(8, 2048);
+        let deps = TunDeps {
+            extra_routes: Some(rx),
+            ..deps(None)
+        };
+        let runner = TunRunner::start_with(
+            &o,
+            device,
+            Keeper::default(),
+            platform(Os::Linux, &o, recorder.clone()),
+            deps,
+            None,
+        )
+        .wait()
+        .await
+        .unwrap();
+        let has = |op, target: &str| {
+            lock(&recorder.log)
+                .iter()
+                .any(|(o, what)| *o == op && what == target)
+        };
+        assert!(has(Op::Add, "route 10.10.0.0/16 via 198.18.0.2"));
+        assert!(!has(Op::Add, "route 100.64.0.2/32 via 198.18.0.2"));
+
+        lock(&recorder.log).clear();
+        tx.send(vec![Prefix::parse("10.20.0.0/16").unwrap()])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !lock(&recorder.log)
+                .iter()
+                .any(|(o, what)| *o == Op::Add && what == "route 10.20.0.0/16 via 198.18.0.2")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(has(Op::Delete, "route 10.10.0.0/16 via 198.18.0.2"));
+
+        lock(&recorder.log).clear();
+        runner.stop().await;
+        assert!(has(Op::Delete, "route 10.20.0.0/16 via 198.18.0.2"));
     }
 }

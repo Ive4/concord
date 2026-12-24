@@ -50,6 +50,7 @@ async fn chains_with(dns: Option<Arc<dyn DnsHijack>>) -> Vec<String> {
         congestion: Congestion::Cubic,
         exclusion: None,
         address_sets: None,
+        extra_routes: None,
         tasks: Tasks::current(Default::default(), Default::default()),
     };
     let starting = TunRunner::start(&options, DeviceSource::Create, deps);

@@ -387,8 +387,9 @@ fn start(
         index: 3,
     };
     let platform = Platform {
+        os: Os::Linux,
         plan: crate::route::plan(Os::Linux, options, &iface)?,
-        device_index: 0,
+        device_index: iface.index,
         device_name: iface.name,
         backend: Box::new(recorder),
     };
@@ -398,6 +399,7 @@ fn start(
         congestion: Congestion::Cubic,
         exclusion,
         address_sets: None,
+        extra_routes: None,
         tasks: concord_common::Tasks::current(Default::default(), Default::default()),
     };
     Ok(TunRunner::start_with(

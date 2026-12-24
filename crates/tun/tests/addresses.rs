@@ -46,6 +46,7 @@ async fn every_prefix_is_on_the_interface_and_its_dns_address_hijacked() {
         congestion: Congestion::Cubic,
         exclusion: None,
         address_sets: None,
+        extra_routes: None,
         tasks: Tasks::current(Default::default(), Default::default()),
     };
     let runner = TunRunner::start(&options, DeviceSource::Create, deps)
@@ -112,6 +113,7 @@ async fn a_repeated_prefix_does_not_fail_the_start() {
         congestion: Congestion::Cubic,
         exclusion: None,
         address_sets: None,
+        extra_routes: None,
         tasks: Tasks::current(Default::default(), Default::default()),
     };
     let runner = TunRunner::start(&options, DeviceSource::Create, deps)

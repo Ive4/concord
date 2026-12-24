@@ -495,6 +495,10 @@ impl TailnetSlot {
         self.0.view.load().has_subnets()
     }
 
+    pub(crate) fn tun_routes(&self) -> Vec<(IpAddr, u8)> {
+        self.0.view.load().tun_routes()
+    }
+
     pub(crate) fn has_exact_host(&self, host: &str) -> bool {
         self.0.view.load().has_exact_host(host)
     }

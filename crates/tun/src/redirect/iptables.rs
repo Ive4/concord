@@ -93,6 +93,13 @@ impl Installed {
         Ok(())
     }
 
+    pub(crate) async fn refresh_routed(&self, inputs: &Inputs<'_>) -> io::Result<()> {
+        for &family in &self.0 {
+            restore(family, &inputs.iptables_refresh_routed(family)).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn remove(self) -> io::Result<()> {
         let mut outcome = Ok(());
         for family in self.0 {

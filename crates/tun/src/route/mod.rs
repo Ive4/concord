@@ -37,6 +37,7 @@ pub use desktop::{ManagerBackend, plan_desktop};
 pub use linux::plan_linux;
 #[cfg(any(linux_host, test))]
 pub(crate) use ranges::auto_route_ranges;
+pub(crate) use ranges::extra_route_ranges;
 pub use ranges::{excluded_uids, subtract};
 pub use strict::{Cond, FilterSpec, Layer, StrictRoute, Verdict};
 
@@ -270,6 +271,53 @@ pub fn plan(os: Os, options: &TunOptions, iface: &IfaceInfo) -> io::Result<Plan>
     }
 }
 
+pub fn extra_routes(
+    os: Os,
+    options: &TunOptions,
+    iface: &IfaceInfo,
+    extra: &[Prefix],
+) -> Vec<RouteSpec> {
+    let ranges = extra_route_ranges(os, options, extra);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let next = |addresses: &[Prefix]| {
+        addresses
+            .first()
+            .and_then(|first| first.next_host().or(Some(first.addr())))
+    };
+    let table = match os {
+        Os::Linux => match options.linux_routing() {
+            Ok((table, _)) => Some(table),
+            Err(_) => return Vec::new(),
+        },
+        Os::MacOs | Os::Windows => None,
+        Os::Other => return Vec::new(),
+    };
+    ranges
+        .into_iter()
+        .map(|dest| {
+            let addrs = if dest.is_ipv4() {
+                &options.inet4_address
+            } else {
+                &options.inet6_address
+            };
+            let gateway = match os {
+                Os::MacOs => None,
+                Os::Windows => next(addrs),
+                Os::Linux => addrs.first().and_then(Prefix::next_host),
+                Os::Other => None,
+            };
+            RouteSpec {
+                dest,
+                gateway,
+                if_index: iface.index,
+                table,
+            }
+        })
+        .collect()
+}
+
 /// A rule listed and gone before its delete counts as neither.
 #[derive(Debug, Default)]
 pub struct Swept {
@@ -334,6 +382,7 @@ pub struct RouteSession<B: RouteBackend> {
     plan: Plan,
     /// The steps that went in.
     held: BTreeSet<usize>,
+    extra: Vec<RouteSpec>,
 }
 
 impl<B: RouteBackend> RouteSession<B> {
@@ -342,6 +391,7 @@ impl<B: RouteBackend> RouteSession<B> {
             backend,
             plan,
             held: BTreeSet::new(),
+            extra: Vec::new(),
         }
     }
 
@@ -471,12 +521,49 @@ impl<B: RouteBackend> RouteSession<B> {
         (removed, failures)
     }
 
+    pub async fn sync_extra_routes(&mut self, desired: Vec<RouteSpec>) -> Vec<RouteError> {
+        if self.extra == desired {
+            return Vec::new();
+        }
+        let mut failures = Vec::new();
+        let mut kept = Vec::new();
+        let previous = std::mem::take(&mut self.extra);
+        for spec in previous.into_iter().rev() {
+            if desired.contains(&spec) {
+                kept.push(spec);
+            } else {
+                delete(&mut self.backend, &Step::Route(spec), &mut failures).await;
+            }
+        }
+        kept.reverse();
+        self.extra = kept;
+        for spec in desired {
+            if self.extra.contains(&spec) {
+                continue;
+            }
+            let step = Step::Route(spec.clone());
+            match self.backend.apply(Op::Add, &step).await {
+                Ok(()) => self.extra.push(spec),
+                Err(source) => failures.push(RouteError {
+                    step: step.describe(),
+                    source,
+                }),
+            }
+        }
+        failures
+    }
+
     pub async fn teardown(mut self, owner: Option<&dyn SelfExclusion>) -> Vec<RouteError> {
         let mut failures = Vec::new();
         let at = self.plan.sweep_at();
         self.undo(at..self.plan.steps.len(), owner, &mut failures)
             .await;
         failures.extend(self.clear_rules().await.1);
+        if self.plan.route_undo == RouteUndo::Installed {
+            for spec in std::mem::take(&mut self.extra).into_iter().rev() {
+                delete(&mut self.backend, &Step::Route(spec), &mut failures).await;
+            }
+        }
         self.undo(0..at, owner, &mut failures).await;
         failures
     }
@@ -1016,5 +1103,67 @@ mod tests {
             index: 5,
         };
         assert_eq!(plan(Os::Other, &options, &iface).unwrap(), Plan::default());
+    }
+
+    #[tokio::test]
+    async fn sync_extra_routes_diffs_and_tears_down_per_undo_policy() {
+        let spec = |dest: &str| RouteSpec {
+            dest: Prefix::parse(dest).unwrap(),
+            gateway: None,
+            if_index: 1,
+            table: None,
+        };
+        let recorder = Recorder::default();
+        let mut session = RouteSession::new(recorder.clone(), desktop(RouteUndo::Installed));
+        session.install(None).await.unwrap();
+        lock(&recorder.log).clear();
+
+        assert!(
+            session
+                .sync_extra_routes(vec![spec("10.10.0.0/16"), spec("172.16.0.0/16")])
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            adds(&recorder),
+            ["route 10.10.0.0/16", "route 172.16.0.0/16"]
+        );
+        assert!(deletes(&recorder).is_empty());
+
+        lock(&recorder.log).clear();
+        assert!(
+            session
+                .sync_extra_routes(vec![spec("10.10.0.0/16"), spec("192.168.50.0/24")])
+                .await
+                .is_empty()
+        );
+        assert_eq!(deletes(&recorder), ["route 172.16.0.0/16"]);
+        assert_eq!(adds(&recorder), ["route 192.168.50.0/24"]);
+
+        lock(&recorder.log).clear();
+        assert!(session.teardown(None).await.is_empty());
+        assert_eq!(
+            deletes(&recorder),
+            [
+                "route 192.168.50.0/24",
+                "route 10.10.0.0/16",
+                "dns on tun0",
+                "route 30.0.0.0/8",
+                "route 20.0.0.0/8",
+                "route 10.0.0.0/8",
+            ]
+        );
+
+        let win_recorder = Recorder::default();
+        let mut win = RouteSession::new(win_recorder.clone(), desktop(RouteUndo::WithDevice));
+        win.install(None).await.unwrap();
+        assert!(
+            win.sync_extra_routes(vec![spec("10.10.0.0/16")])
+                .await
+                .is_empty()
+        );
+        lock(&win_recorder.log).clear();
+        assert!(win.teardown(None).await.is_empty());
+        assert_eq!(deletes(&win_recorder), ["dns on tun0"]);
     }
 }

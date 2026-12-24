@@ -253,6 +253,45 @@ pub(crate) fn congestion_of(name: &str) -> Congestion {
 pub(crate) struct Hooks {
     pub exclusion: Option<Arc<dyn SelfExclusion>>,
     pub address_sets: Option<watch::Receiver<AddressSets>>,
+    pub extra_routes: Option<watch::Receiver<Vec<Prefix>>>,
+}
+
+fn mesh_prefixes(mesh: &concord_mesh::Mesh) -> Vec<Prefix> {
+    mesh.tun_routes()
+        .into_iter()
+        .filter_map(|(addr, len)| Prefix::new(addr, len))
+        .collect()
+}
+
+pub(crate) fn watch_mesh_routes(
+    mesh: &Arc<concord_mesh::Mesh>,
+    tasks: &Tasks,
+) -> watch::Receiver<Vec<Prefix>> {
+    let mut changes = mesh.watch();
+    let initial = mesh_prefixes(mesh);
+    let mesh = Arc::clone(mesh);
+    let (sender, receiver) = watch::channel(initial);
+    drop(tasks.spawn(async move {
+        loop {
+            tokio::select! {
+                () = sender.closed() => return,
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+            let next = mesh_prefixes(&mesh);
+            sender.send_if_modified(|held| {
+                let differs = *held != next;
+                if differs {
+                    *held = next;
+                }
+                differs
+            });
+        }
+    }));
+    receiver
 }
 
 /// `listener.ReCreateTun` and the Android start share everything but the descriptor.
@@ -290,6 +329,7 @@ pub(crate) fn start_runner(
             congestion,
             exclusion: hooks.exclusion,
             address_sets: hooks.address_sets,
+            extra_routes: hooks.extra_routes,
             tasks,
         },
     )

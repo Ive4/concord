@@ -570,3 +570,13 @@ async fn network_change_refreshes_system_servers_and_keeps_published_dns() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn watch_mesh_routes_stops_when_receiver_drops() {
+    let engine = bare_engine();
+    let rx = crate::tun::watch_mesh_routes(&engine.shared.mesh, &engine.shared.proxy_tasks.tasks());
+    assert!(rx.borrow().is_empty());
+    drop(rx);
+    tokio::task::yield_now().await;
+    engine.shutdown().await;
+}

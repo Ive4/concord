@@ -9,7 +9,7 @@ use concord_common::cidr::IpCidrSet;
 
 use super::{DNS_PORT, Inputs};
 use crate::options::IdRange;
-use crate::route::{Family, Os, auto_route_ranges};
+use crate::route::Family;
 
 const PREROUTING: &str = "concord-prerouting";
 const MAC: &str = "concord-mac";
@@ -187,18 +187,7 @@ impl Inputs<'_> {
         for name in &self.options.include_interface {
             nat.rule(PREROUTING, format!("-i {name} -g {next}"));
         }
-        if self.narrowed() {
-            let mut routed = IpCidrSet::default();
-            for prefix in auto_route_ranges(self.options, Os::Linux) {
-                routed.add_prefix(prefix.addr(), prefix.len());
-            }
-            routed.merge();
-            for (address, bits) in prefixes(&routed, family) {
-                nat.rule(ROUTED, format!("-d {address}/{bits} -g {TAKE}"));
-            }
-        } else {
-            nat.rule(ROUTED, format!("-g {TAKE}"));
-        }
+        self.routed_rules(&mut nat, family);
         if self.resolver(family).is_some() {
             let of_family =
                 |to: &Option<IpAddr>| to.is_none_or(|ip| ip.is_ipv4() == (family == Family::V4));
@@ -246,10 +235,29 @@ impl Inputs<'_> {
         nat.rule(LOCAL, format!("-p tcp -j REDIRECT --to-ports {port}"));
     }
 
+    fn routed_rules(&self, nat: &mut Table, family: Family) {
+        if self.narrowed() {
+            let mut routed = super::routed_addresses(self.options, self.extra_routes);
+            routed.merge();
+            for (address, bits) in prefixes(&routed, family) {
+                nat.rule(ROUTED, format!("-d {address}/{bits} -g {TAKE}"));
+            }
+        } else {
+            nat.rule(ROUTED, format!("-g {TAKE}"));
+        }
+    }
+
     /// What replaces the chains that name the host's networks, after those changed.
     pub(crate) fn iptables_refresh(&self, family: Family) -> String {
         let mut nat = Table::new("nat");
         self.address_chains(&mut nat, family);
+        nat.commit()
+    }
+
+    pub(crate) fn iptables_refresh_routed(&self, family: Family) -> String {
+        let mut nat = Table::new("nat");
+        nat.chain(ROUTED);
+        self.routed_rules(&mut nat, family);
         nat.commit()
     }
 }
@@ -330,6 +338,7 @@ mod tests {
             port: 4321,
             local: &local,
             sets: &AddressSets::default(),
+            extra_routes: &[],
             hijack: &hijack,
         })
     }
@@ -534,6 +543,25 @@ mod tests {
         );
         let all = install(&options(), &[], Family::V4);
         assert_eq!(rules_of(&all, ROUTED), ["-g concord-take"]);
+
+        let mut excluded = options();
+        excluded.auto_route = true;
+        excluded.route_exclude_address = vec![Prefix::parse("10.0.0.0/8").unwrap()];
+        let extra = [Prefix::parse("10.10.0.0/16").unwrap()];
+        let refreshed = Inputs {
+            options: &excluded,
+            marks: None,
+            device: "tun7",
+            port: 4321,
+            local: &IpCidrSet::default(),
+            sets: &AddressSets::default(),
+            extra_routes: &extra,
+            hijack: &[],
+        }
+        .iptables_refresh_routed(Family::V4);
+        assert!(refreshed.contains(":concord-routed - [0:0]"));
+        assert!(refreshed.contains("-A concord-routed -d 10.10.0.0/16 -g concord-take"));
+        assert!(!refreshed.contains("-I "));
     }
 
     #[test]

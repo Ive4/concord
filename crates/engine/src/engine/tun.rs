@@ -20,6 +20,7 @@ use crate::faults::{Service, ServiceFault};
 use crate::tun::redirect::{self, RouteSets};
 use crate::tun::{
     Hooks, KeepOffDevice, announce, congestion_of, host_has_ipv6, options_of, start_runner,
+    watch_mesh_routes,
 };
 #[cfg(unix)]
 use crate::tun::{InheritedTun, TunStartError, vpn_options};
@@ -143,6 +144,8 @@ impl Engine {
         sets: RouteSets,
     ) -> Starting {
         let tasks = self.shared.proxy_tasks.tasks();
+        let extra_routes = (matches!(source, DeviceSource::Create) && options.auto_route)
+            .then(|| watch_mesh_routes(&self.shared.mesh, &tasks));
         start_runner(
             &self.shared.tunnel,
             &self.shared.sockets,
@@ -152,6 +155,7 @@ impl Engine {
             Hooks {
                 exclusion,
                 address_sets: sets.watch(&self.shared.rule_providers, &self.route, &tasks),
+                extra_routes,
             },
             tasks,
         )

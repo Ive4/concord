@@ -20,8 +20,8 @@ use super::netfilter::Netfilter;
 use super::rules::{self, Inputs};
 use super::wire::{self, Batch};
 use super::{AddressSets, Backend, Redirect};
-use crate::options::TunOptions;
-use crate::route::Family;
+use crate::options::{Prefix, TunOptions};
+use crate::route::{Family, Os};
 use crate::stack::{DnsConfig, FlowSink};
 
 fn delete_table(netfilter: &Netfilter) -> io::Result<()> {
@@ -117,6 +117,7 @@ pub(crate) struct Start<'a> {
     pub sink: Arc<dyn FlowSink>,
     pub dns: Option<Arc<DnsConfig>>,
     pub sets: Option<watch::Receiver<AddressSets>>,
+    pub extra_routes: Option<watch::Receiver<Vec<Prefix>>>,
     pub tasks: &'a Tasks,
 }
 
@@ -147,6 +148,13 @@ impl AutoRedirect {
             .as_mut()
             .map(|sets| sets.borrow_and_update().clone())
             .unwrap_or_default();
+        let mut extra_routes = start.extra_routes;
+        let initial_extra = extra_routes
+            .as_mut()
+            .map(|rx| {
+                crate::route::extra_route_ranges(Os::Linux, start.options, &rx.borrow_and_update())
+            })
+            .unwrap_or_default();
         let shape = Shape {
             options: start.options.clone(),
             redirect: start.redirect.clone(),
@@ -157,7 +165,7 @@ impl AutoRedirect {
                 .as_deref()
                 .map_or_else(Vec::new, |dns| dns.matcher.listed().to_vec()),
         };
-        let inputs = shape.inputs(&local, &initial);
+        let inputs = shape.inputs(&local, &initial, &initial_extra);
         let installing = match start.redirect {
             Redirect::Iptables => iptables::Installed::new(&inputs)
                 .await
@@ -172,13 +180,22 @@ impl AutoRedirect {
             addresses,
             local,
             applied: initial,
+            extra_routes: initial_extra,
         };
         let handoff = Handoff {
             sink: start.sink,
             dns: start.dns,
             tasks: start.tasks.clone(),
         };
-        let task = task.spawn(listener, handoff, sets, messages, stop.clone(), connection);
+        let task = task.spawn(
+            listener,
+            handoff,
+            sets,
+            extra_routes,
+            messages,
+            stop.clone(),
+            connection,
+        );
         Ok(AutoRedirect { stop, task })
     }
 
@@ -298,7 +315,12 @@ struct Shape {
 }
 
 impl Shape {
-    fn inputs<'a>(&'a self, local: &'a IpCidrSet, sets: &'a AddressSets) -> Inputs<'a> {
+    fn inputs<'a>(
+        &'a self,
+        local: &'a IpCidrSet,
+        sets: &'a AddressSets,
+        extra_routes: &'a [Prefix],
+    ) -> Inputs<'a> {
         Inputs {
             options: &self.options,
             marks: self.redirect.marks(),
@@ -306,6 +328,7 @@ impl Shape {
             port: self.port,
             local,
             sets,
+            extra_routes,
             hijack: &self.hijack,
         }
     }
@@ -352,9 +375,10 @@ struct Task {
     addresses: Addresses,
     local: IpCidrSet,
     applied: AddressSets,
+    extra_routes: Vec<Prefix>,
 }
 
-async fn changed(sets: &mut Option<watch::Receiver<AddressSets>>) -> AddressSets {
+async fn changed<T: Clone>(sets: &mut Option<watch::Receiver<T>>) -> T {
     if let Some(receiver) = sets {
         if receiver.changed().await.is_ok() {
             return receiver.borrow_and_update().clone();
@@ -367,11 +391,13 @@ async fn changed(sets: &mut Option<watch::Receiver<AddressSets>>) -> AddressSets
 impl Task {
     /// Not cancelled by the group's stop, which `run` watches itself: cancelling it from outside
     /// can drop it before it has deleted the table.
+    #[allow(clippy::too_many_arguments, reason = "internal task spawn")]
     fn spawn<M>(
         self,
         listener: TcpListener,
         handoff: Handoff,
         sets: Option<watch::Receiver<AddressSets>>,
+        extra_routes: Option<watch::Receiver<Vec<Prefix>>>,
         messages: M,
         stop: CancellationToken,
         connection: JoinHandle<()>,
@@ -381,7 +407,8 @@ impl Task {
     {
         let tasks = handoff.tasks.clone();
         tasks.spawn_to_end_join(async move {
-            self.run(listener, handoff, sets, messages, stop).await;
+            self.run(listener, handoff, sets, extra_routes, messages, stop)
+                .await;
             connection.abort();
         })
     }
@@ -391,6 +418,7 @@ impl Task {
         listener: TcpListener,
         handoff: Handoff,
         mut sets: Option<watch::Receiver<AddressSets>>,
+        mut extra_routes: Option<watch::Receiver<Vec<Prefix>>>,
         mut messages: M,
         stop: CancellationToken,
     ) {
@@ -403,6 +431,7 @@ impl Task {
                             self.refresh_local().await;
                         }
                         next = changed(&mut sets) => self.apply_sets(next),
+                        next = changed(&mut extra_routes) => self.apply_extra_routes(next).await,
                         () = self.installed.disturbed() => self.accept_again(),
                     }
                 }
@@ -419,7 +448,9 @@ impl Task {
 
     fn accept_again(&self) {
         if let Installed::Nftables(Nftables { netfilter, .. }) = &self.installed {
-            let inputs = self.shape.inputs(&self.local, &self.applied);
+            let inputs = self
+                .shape
+                .inputs(&self.local, &self.applied, &self.extra_routes);
             docker::accept(netfilter, &self.shape.device, &inputs.carried());
         }
     }
@@ -449,7 +480,7 @@ impl Task {
             }
             Installed::Iptables(installed) => {
                 installed
-                    .refresh(&self.shape.inputs(&local, &self.applied))
+                    .refresh(&self.shape.inputs(&local, &self.applied, &self.extra_routes))
                     .await
             }
         };
@@ -486,6 +517,41 @@ impl Task {
         match netfilter.commit(batch) {
             Ok(()) => self.applied = next,
             Err(err) => tracing::warn!("auto-redirect route sets were not updated: {err}"),
+        }
+    }
+
+    async fn apply_extra_routes(&mut self, next: Vec<Prefix>) {
+        if self.shape.options.route_address.is_empty()
+            && self.shape.options.route_exclude_address.is_empty()
+        {
+            return;
+        }
+        let next = crate::route::extra_route_ranges(Os::Linux, &self.shape.options, &next);
+        if next == self.extra_routes {
+            return;
+        }
+        let refreshed = match &self.installed {
+            Installed::Nftables(Nftables { netfilter, .. }) => {
+                let routed = rules::routed_addresses(&self.shape.options, &next);
+                let mut batch = Batch::new();
+                for family in [Family::V4, Family::V6] {
+                    batch.replace_ranges(
+                        rules::routed_set(family),
+                        family,
+                        &rules::ranges_of(&routed, family),
+                    );
+                }
+                netfilter.commit(batch)
+            }
+            Installed::Iptables(installed) => {
+                installed
+                    .refresh_routed(&self.shape.inputs(&self.local, &self.applied, &next))
+                    .await
+            }
+        };
+        match refreshed {
+            Ok(()) => self.extra_routes = next,
+            Err(err) => tracing::warn!("auto-redirect routed addresses were not updated: {err}"),
         }
     }
 }
@@ -592,6 +658,7 @@ mod tests {
                 },
                 local: IpCidrSet::default(),
                 applied: AddressSets::default(),
+                extra_routes: Vec::new(),
             };
             let handoff = Handoff {
                 sink: Arc::new(Unused),
@@ -605,6 +672,7 @@ mod tests {
             let running = task.spawn(
                 listener::bind().unwrap(),
                 handoff,
+                None,
                 None,
                 messages,
                 CancellationToken::new(),
