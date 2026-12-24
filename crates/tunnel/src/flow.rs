@@ -28,11 +28,20 @@ pub enum MeshUse {
 
 impl MeshUse {
     /// `cx` as `node` may be asked for something in it.
-    pub(crate) fn admit<'a>(self, cx: DialCx<'a>, node: &str) -> io::Result<DialCx<'a>> {
+    pub(crate) fn admit<'a>(
+        self,
+        cx: DialCx<'a>,
+        mesh_outbounds: &'a [Arc<str>],
+        node: &str,
+    ) -> io::Result<DialCx<'a>> {
         match self {
             MeshUse::Allowed => Ok(cx),
             MeshUse::Barred => {
-                let cx = cx.barring(TAILSCALE);
+                let cx = if mesh_outbounds.is_empty() {
+                    cx.barring(TAILSCALE)
+                } else {
+                    cx.barring_many(mesh_outbounds)
+                };
                 cx.admits(node).map(|()| cx)
             }
         }
@@ -165,13 +174,15 @@ impl FlowState {
         &self,
         env: &'a DialEnv,
         decision: &'a Decision,
+        mesh_outbounds: &'a [Arc<str>],
         deadline: Instant,
     ) -> io::Result<DialCx<'a>> {
         let mut cx = DialCx::new(env, Initiator::Other, Some(deadline))
             .with_mesh_name(decision.claimed_name());
         cx.inbound = Some((self.meta.src, self.meta.arrived_at()));
         cx.carrier = Some(&decision.carried);
-        self.mesh_use.admit(cx, &decision.leaf.info().name)
+        self.mesh_use
+            .admit(cx, mesh_outbounds, &decision.leaf.info().name)
     }
 
     pub fn is_inner(&self) -> bool {

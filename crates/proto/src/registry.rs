@@ -192,6 +192,7 @@ macro_rules! with_methods {
             { kind: unary, fun: tun_start, name: "tun.start", exec: Serial, params: $crate::types::TunStartParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: tun_stop, name: "tun.stop", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
 
+            { kind: unary, fun: mesh_list, name: "mesh.list", exec: Concurrent, params: $crate::types::MeshParams, result: $crate::types::MeshListResult, event: (), policy: None, cap: None }
             { kind: unary, fun: mesh_status, name: "mesh.status", exec: Concurrent, params: $crate::types::MeshParams, result: $crate::types::MeshStatus, event: (), policy: None, cap: None }
             { kind: stream, fun: mesh_watch, name: "mesh.watch", exec: Inline, params: $crate::types::MeshWatchParams, result: $crate::types::MeshStatus, event: $crate::types::MeshStatus, policy: Latest, cap: None }
             { kind: unary, fun: mesh_set_exit_node, name: "mesh.setExitNode", exec: Serial, params: $crate::types::MeshExitNodeParams, result: $crate::types::Empty, event: (), policy: None, cap: None }

@@ -144,6 +144,8 @@ dto! {
         /// none. A core a host drives takes them from here only, never from the profile.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tailscale_inbound: Option<TailscaleInbound>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tailscale_inbounds: Option<BTreeMap<String, TailscaleInbound>>,
     }
 
     /// What a replay takes from the platform at this start. Nothing here is saved: an absent or

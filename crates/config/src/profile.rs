@@ -151,26 +151,24 @@ struct Names {
     reserved: HashSet<String>,
 }
 
-/// The outbounds a profile names without defining them: the built-in ones, and TAILSCALE while
-/// the profile joins the tailnet.
-pub(crate) fn undefined_outbounds(tailnet: bool) -> HashSet<String> {
+pub(crate) fn undefined_outbounds_with_mesh(mesh_outbounds: &[String]) -> HashSet<String> {
     let mut known: HashSet<String> = builtin::names()
         .filter(|name| *name != "GLOBAL")
         .map(str::to_string)
         .collect();
-    if tailnet {
-        known.insert(concord_common::mesh::TAILSCALE.to_string());
-    }
+    known.extend(mesh_outbounds.iter().cloned());
     known
 }
 
 impl Names {
     fn initial(mesh: &MeshConfig) -> Names {
-        let known = undefined_outbounds(mesh.tailscale.is_some());
-        let mut reserved = HashSet::new();
-        if mesh.tailscale.is_some() {
-            reserved.insert(concord_common::mesh::TAILSCALE.to_string());
-        }
+        let mesh_outbounds: Vec<String> = mesh
+            .enabled_outbounds()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let known = undefined_outbounds_with_mesh(&mesh_outbounds);
+        let reserved = mesh_outbounds.into_iter().collect();
         Names {
             known,
             groups: HashSet::new(),
@@ -191,14 +189,18 @@ impl Names {
 }
 
 fn validate_mesh_dialer(mesh: &MeshConfig, names: &Names) -> Result<()> {
-    if let Some(ts) = &mesh.tailscale
-        && !ts.dialer_proxy.is_empty()
-        && !names.resolves(&ts.dialer_proxy)
-    {
-        return Err(ConfigError::new(format!(
-            "mesh.tailscale dialer-proxy [{}] not found",
-            ts.dialer_proxy
-        )));
+    for account in mesh.accounts() {
+        let dialer = &account.mesh.dialer_proxy;
+        if !dialer.is_empty() && !names.resolves(dialer) {
+            let at = if account.id == concord_common::mesh::DEFAULT_TAILSCALE_ID {
+                "mesh.tailscale".to_string()
+            } else {
+                format!("mesh.tailnets[{}]", account.id)
+            };
+            return Err(ConfigError::new(format!(
+                "{at} dialer-proxy [{dialer}] not found"
+            )));
+        }
     }
     Ok(())
 }
@@ -623,12 +625,8 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
     validate_dialers(&proxies, &names)?;
     validate_mesh_dialer(&mesh, &names)?;
     if !names.groups.contains("GLOBAL") {
-        let extra: &[&str] = if mesh.tailscale.is_some() {
-            &[concord_common::mesh::TAILSCALE]
-        } else {
-            &[]
-        };
-        groups.push(GroupDef::global(&proxies, &groups, extra));
+        let extra = mesh.enabled_outbounds();
+        groups.push(GroupDef::global(&proxies, &groups, &extra));
     }
 
     let provider_names: HashSet<&str> = rule_providers.iter().map(|p| p.name.as_str()).collect();
@@ -854,12 +852,31 @@ rules:
     }
 
     #[test]
-    fn a_dns_server_of_a_node_set_aside_is_skipped_and_a_list_of_only_those_answers_refused() {
-        a_node_dns_server_is_skipped("ts", "tailscale");
+    fn a_tailscale_dns_server_is_kept_in_nameserver_and_policy() {
+        let profile = load_text(
+            "dns:\n  nameserver: ['ts://node', 8.8.8.8]\n  nameserver-policy: {'+.ts.net': 'tailscale://office'}\n",
+        )
+        .unwrap();
+        let texts: Vec<&str> = profile
+            .dns
+            .nameserver
+            .iter()
+            .map(|ns| ns.text.as_str())
+            .collect();
+        assert_eq!(texts, ["ts://node", "8.8.8.8"]);
+        assert_eq!(
+            profile.dns.nameserver[0].scheme,
+            crate::dns::UpstreamScheme::Tailscale
+        );
+        let policy = &profile.dns.nameserver_policy[0].servers;
+        assert_eq!(policy.len(), 1);
+        assert_eq!(policy[0].scheme, crate::dns::UpstreamScheme::Tailscale);
+        assert_eq!(policy[0].host, "office");
+        assert!(profile.warnings().is_empty(), "{:?}", profile.warnings());
     }
 
     #[test]
-    fn a_default_nameserver_of_a_node_set_aside_is_skipped_and_the_rest_must_be_addresses() {
+    fn a_tailscale_default_nameserver_must_use_an_ip_host() {
         for scheme in ["ts", "tailscale"] {
             let dns =
                 |servers: &str| load_text(&format!("dns:\n  default-nameserver: [{servers}]\n"));
@@ -870,49 +887,19 @@ rules:
                 .iter()
                 .map(|ns| ns.text.as_str())
                 .collect();
-            assert_eq!(texts, ["udp://192.0.2.53"], "{scheme}");
-            let warned = |w: &crate::Warning| w.path() == "dns.default-nameserver[0]";
-            assert!(mixed.warnings().iter().any(warned));
+            assert_eq!(
+                texts,
+                [format!("{scheme}://192.0.2.1"), "udp://192.0.2.53".into()],
+                "{scheme}"
+            );
+            assert!(mixed.warnings().is_empty(), "{:?}", mixed.warnings());
 
-            let only = dns(&format!("'{scheme}://192.0.2.1'")).unwrap();
-            let refused = crate::dns::UpstreamScheme::Rcode(crate::dns::Rcode::Refused);
-            assert_eq!(only.dns.default_nameserver.len(), 1);
-            assert_eq!(only.dns.default_nameserver[0].scheme, refused, "{scheme}");
-
-            let named = dns(&format!("'{scheme}://192.0.2.1', 'udp://ns.example'")).unwrap_err();
-            let expected =
-                "dns.default-nameserver[1]: default nameserver should be pure IP: udp://ns.example";
-            assert!(named.message().contains(expected), "{named}");
+            let named = dns(&format!("'{scheme}://office'")).unwrap_err();
+            let expected = format!(
+                "dns.default-nameserver[0]: default nameserver should be pure IP: {scheme}://office"
+            );
+            assert!(named.message().contains(&expected), "{named}");
         }
-    }
-
-    fn a_node_dns_server_is_skipped(first: &str, second: &str) {
-        let profile = load_text(&format!(
-            "dns:\n  nameserver: ['{first}://node', 8.8.8.8]\n  nameserver-policy: {{'+.ts.net': '{second}://node'}}\n",
-        ))
-        .unwrap();
-        let texts: Vec<&str> = profile
-            .dns
-            .nameserver
-            .iter()
-            .map(|ns| ns.text.as_str())
-            .collect();
-        assert_eq!(texts, ["8.8.8.8"]);
-        let policy = &profile.dns.nameserver_policy[0].servers;
-        assert_eq!(policy.len(), 1);
-        assert_eq!(
-            policy[0].scheme,
-            crate::dns::UpstreamScheme::Rcode(crate::dns::Rcode::Refused)
-        );
-        let reported = profile.warnings();
-        let warned: Vec<(&str, &str)> = reported.iter().map(|w| (w.code(), w.path())).collect();
-        assert_eq!(
-            warned,
-            [
-                ("not_applied", "dns.nameserver[0]"),
-                ("not_applied", "dns.nameserver-policy[+.ts.net][0]"),
-            ]
-        );
     }
 
     #[test]
@@ -1227,12 +1214,11 @@ proxy-groups:
         let profile = load_text(text).unwrap();
         let reported = profile.warnings();
         let paths: Vec<&str> = reported.iter().map(|w| w.path()).collect();
-        assert_eq!(paths, ["dns.nameserver[0]", "dns.nameserver"]);
-        let warned = format!("{reported:?}");
-        assert!(
-            warned.contains("ts://user:hunter2@node/hunter2"),
-            "{warned}"
-        );
+        assert_eq!(paths, ["dns.nameserver"]);
+        let ts = &profile.dns.nameserver[0];
+        assert_eq!(ts.scheme, crate::dns::UpstreamScheme::Tailscale);
+        assert_eq!(ts.host, "node");
+        assert_eq!(ts.text, "ts://user:hunter2@node/hunter2");
         let https = profile.dns.nameserver.last().unwrap();
         assert_eq!(
             (https.host.as_str(), https.path.as_str()),

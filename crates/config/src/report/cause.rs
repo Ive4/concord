@@ -130,8 +130,6 @@ causes! {
     ProviderEmptied: "provider_emptied", All;
     RuleUnknownScript: "rule_unknown_script", All;
     HostUnknownScript: "invalid_host", All;
-    DnsUpstreamSkipped: "not_applied", All;
-    DnsFallbackDropped: "not_applied", All;
     DhcpAsSystem: "dhcp_as_system", All;
     ListenerSkipped: "listener_skipped", All;
     ListenerWithoutTls: "listener_option", All;

@@ -11,6 +11,7 @@ mod inbox;
 mod inline_alloc;
 mod inline_gate;
 mod launch;
+mod multi;
 mod outbound;
 mod receipts;
 mod remembered;
@@ -28,6 +29,7 @@ mod via;
 
 pub use claims::{Claims, LeftOut};
 pub use concord_tsnet::runtime_bytes as tailscale_runtime_bytes;
+pub use multi::{AccountStageInput, StagedAccounts};
 pub use remembered::{SUFFIXES_FILE, StateFile};
 pub use service::{
     Committed, Mesh, MeshPlan, ReconcileGoal, ReconcileOutcome, Staged, StagedToken, Stale,

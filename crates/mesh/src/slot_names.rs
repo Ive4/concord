@@ -72,6 +72,45 @@ impl TailnetSlot {
         }
     }
 
+    pub(crate) async fn query_dns_direct(
+        &self,
+        query: &[u8],
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Vec<u8>> {
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            let view = self.view();
+            let permit = view.permit();
+            match self.ready_tunnel(permit)? {
+                Some(tunnel) => {
+                    let answer = tokio::time::timeout_at(
+                        deadline,
+                        tunnel.exchange_admitted(permit.rev, query),
+                    )
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+                    match answer {
+                        Ok(answer) => return Ok(answer),
+                        Err(ExchangeErr::StaleRev) => {
+                            self.wait_view_after(permit.rev, deadline).await?;
+                        }
+                        Err(ExchangeErr::Io(err)) => return Err(err),
+                    }
+                }
+                None => {
+                    self.wait_view_after(permit.rev, deadline)
+                        .await
+                        .map_err(|err| match err.kind() {
+                            io::ErrorKind::TimedOut => self.not_running(),
+                            _ => err,
+                        })?;
+                }
+            }
+        }
+    }
+
     pub(crate) fn answer(
         &self,
         host: &str,

@@ -20,7 +20,13 @@ impl Engine {
 
     pub async fn peer_ports_in_force(&self) -> Option<concord_common::mesh::InboundPorts> {
         let state = self.state.lock().await;
-        state.as_ref().map(|applied| applied.peer_ports.clone())
+        state.as_ref().map(|applied| {
+            applied
+                .peer_ports
+                .get(concord_common::mesh::DEFAULT_TAILSCALE_ID)
+                .cloned()
+                .unwrap_or_default()
+        })
     }
 
     pub fn connection_count(&self) -> usize {

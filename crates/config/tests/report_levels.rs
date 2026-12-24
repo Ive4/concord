@@ -65,10 +65,6 @@ fn what_changes_where_traffic_goes_or_which_nodes_work_is_a_warning() {
 
 #[test]
 fn what_changes_how_dns_resolves_is_a_warning() {
-    let skipped = "dns:\n  nameserver: ['ts://node', 8.8.8.8]\n";
-    assert_reported(skipped, Level::Warning, "not_applied", "dns.nameserver[0]");
-    let dropped = "dns:\n  nameserver: ['ts://node']\n  fallback: [8.8.8.8]\n";
-    assert_reported(dropped, Level::Warning, "not_applied", "dns.fallback");
     let dhcp = "dns:\n  enable: true\n  nameserver: ['dhcp://en0']\n";
     let found = levels(dhcp);
     assert!(

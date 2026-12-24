@@ -400,21 +400,12 @@ async fn an_upstream_on_the_tailnet_is_reached_through_it() {
 }
 
 #[tokio::test]
-async fn a_nameserver_list_of_only_tailscale_servers_refuses_and_keeps_off_the_fallback() {
-    let fallback = serve_udp(answer_with(Ipv4Addr::new(10, 9, 9, 9)), Duration::ZERO).await;
-    for lazy in [false, true] {
-        let text = format!(
-            "dns:\n  enable: true\n  nameserver: ['ts://office', 'tailscale://office']\n  fallback: ['{}']\n  fallback-lazy-query: {lazy}\n",
-            fallback.udp_url()
-        );
-        let profile = concord_config::load_str(&text, &Default::default()).unwrap();
-        let sink = Arc::new(Sink::default());
-        let resolver = crate::Resolver::new(&profile.dns, &profile.hosts, deps(&sink)).unwrap();
-        assert!(lookup_v4(&resolver, "db.office.example").await.is_err());
-        let reply = ask_a(&resolver, "db.office.example").await;
-        assert_eq!(reply.metadata.response_code, ResponseCode::Refused);
-    }
-    assert_eq!(fallback.hits(), 0);
+async fn a_nameserver_list_of_missing_tailscale_outbound_fails_without_fallback() {
+    let text = "dns:\n  enable: true\n  nameserver: ['ts://office', 'tailscale://office']\n";
+    let profile = concord_config::load_str(text, &Default::default()).unwrap();
+    let sink = Arc::new(Sink::default());
+    let resolver = crate::Resolver::new(&profile.dns, &profile.hosts, deps(&sink)).unwrap();
+    assert!(lookup_v4(&resolver, "db.office.example").await.is_err());
 }
 
 #[tokio::test]
@@ -1507,4 +1498,69 @@ async fn mesh_self_dns_a_distinct_question_or_outbound_is_not_a_loop() {
         assert_eq!(reply.answers[0].record_type(), RecordType::CNAME);
     }
     assert_eq!(listener.hits(), 0);
+}
+
+#[tokio::test]
+async fn ts_upstream_exchanges_dns_through_named_outbound() {
+    struct NodeAnsweringDialer {
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl crate::UpstreamTunnel for NodeAnsweringDialer {
+        fn begin(self: Arc<Self>) -> Arc<dyn crate::UpstreamDialer> {
+            self
+        }
+    }
+
+    #[async_trait]
+    impl crate::UpstreamDialer for NodeAnsweringDialer {
+        fn knows(&self, via: &str) -> bool {
+            via == "TAILSCALE-WORK"
+        }
+
+        async fn connect(
+            &self,
+            _via: &str,
+            _target: &Address,
+            _lookup: &dyn crate::UpstreamLookup,
+        ) -> std::io::Result<concord_common::BoxStream> {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        }
+
+        async fn bind_udp(
+            &self,
+            _via: &str,
+            _target: &Address,
+        ) -> std::io::Result<Arc<dyn concord_common::PacketSession>> {
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        }
+
+        async fn exchange_node(&self, node: &str, query: &[u8]) -> std::io::Result<Vec<u8>> {
+            lock(&self.seen).push(node.to_string());
+            let req = parse(query);
+            let mut resp = crate::msg::empty_answer(&req);
+            resp.answers.push(crate::msg::a_record(
+                &req.queries[0].name,
+                60,
+                Ipv4Addr::new(100, 64, 9, 9),
+            ));
+            Ok(resp.to_vec().unwrap())
+        }
+    }
+
+    let dialer = Arc::new(NodeAnsweringDialer {
+        seen: Mutex::new(Vec::new()),
+    });
+    let sink = Arc::new(Sink::default());
+    let mut cfg = config(&["ts://TAILSCALE-WORK".to_string()]);
+    cfg.ipv6 = false;
+    let deps = crate::ResolverDeps {
+        dialer: Arc::downgrade(&(dialer.clone() as Arc<dyn crate::UpstreamTunnel>)),
+        ..deps(&sink)
+    };
+    let resolver = crate::Resolver::new(&cfg, &HostsConfig::default(), deps).unwrap();
+    let ips = lookup_v4(&resolver, "svc.corp.internal").await.unwrap();
+    assert_eq!(ips, vec![ip("100.64.9.9")]);
+    assert_eq!(*lock(&dialer.seen), ["TAILSCALE-WORK"]);
+    assert_eq!(sink.records()[0].upstream, "ts://TAILSCALE-WORK");
 }

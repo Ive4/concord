@@ -50,10 +50,14 @@ pub enum MeshPath {
 dto! {
     pub struct MeshParams {
         pub network: MeshNetwork,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub id: Option<String>,
     }
 
     pub struct MeshWatchParams {
         pub network: MeshNetwork,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub id: Option<String>,
         #[serde(flatten)]
         pub watch: super::WatchOptions,
     }
@@ -84,6 +88,10 @@ dto! {
 
     pub struct MeshStatus {
         pub network: MeshNetwork,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub outbound: String,
         pub state: MeshState,
         pub login: MeshLogin,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -97,16 +105,24 @@ dto! {
         pub peers: Vec<MeshPeer>,
     }
 
+    pub struct MeshListResult {
+        pub accounts: Vec<MeshStatus>,
+    }
+
     /// Acts on the node running when the call is served. Success means that node took the
     /// choice, even if another replaced it before the reply; the replacement is not changed.
     pub struct MeshExitNodeParams {
         pub network: MeshNetwork,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub id: Option<String>,
         /// A peer's address or name, `auto:any`, or empty for none.
         pub exit_node: String,
     }
 
     pub struct MeshPingParams {
         pub network: MeshNetwork,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub id: Option<String>,
         /// A peer's address in the network.
         pub addr: String,
         /// Positive timeout in milliseconds; capped at the core's control timeout.

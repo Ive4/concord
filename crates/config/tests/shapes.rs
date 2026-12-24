@@ -206,10 +206,7 @@ fn the_fallback_filter_is_judged_only_beside_a_fallback_that_is_asked() {
             "dns.fallback-filter.geoip",
         ),
     ]);
-    assert_runs(&[
-        "dns: {fallback-filter: {geoip: []}}",
-        "dns: {nameserver: ['ts://n'], fallback: [8.8.8.8], fallback-filter: {geoip: []}}",
-    ]);
+    assert_runs(&["dns: {fallback-filter: {geoip: []}}"]);
 }
 
 #[test]

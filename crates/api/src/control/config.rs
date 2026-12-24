@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use concord_common::mesh::InboundPorts;
+use concord_common::mesh::{DEFAULT_TAILSCALE_ID, InboundPorts};
 use concord_common::{CoreOptions, Origin};
 use concord_engine::{
     ControllerCors, ControllerPatch, Failure, GeneralPatch, IpCidr, Legacy, LifeTicket,
@@ -208,8 +209,14 @@ impl Control {
         let _answering = self.engine.hold_first_loads();
         let mut host = params.host.unwrap_or_default();
         let host_credential = host.host_credential.take();
+        let host_ports_by_id =
+            self.host_peer_ports_map(params.tailscale_inbound, params.tailscale_inbounds)?;
         let admission = PeerAdmission {
-            host_ports: self.host_peer_ports(params.tailscale_inbound)?,
+            host_ports: host_ports_by_id
+                .get(DEFAULT_TAILSCALE_ID)
+                .cloned()
+                .unwrap_or_default(),
+            host_ports_by_id,
             keep_listener_settings: apply.keep_listener_settings,
             host_controller: ControllerPatch {
                 address: host.external_controller,
@@ -256,13 +263,35 @@ impl Control {
 
     /// The ports a host's request opens to tailnet peers. A core that owns its profile reads
     /// them from the profile, whatever a request says.
-    fn host_peer_ports(&self, table: Option<TailscaleInbound>) -> Result<InboundPorts, ApiError> {
+    fn host_peer_ports_map(
+        &self,
+        single: Option<TailscaleInbound>,
+        by_id: Option<BTreeMap<String, TailscaleInbound>>,
+    ) -> Result<BTreeMap<String, InboundPorts>, ApiError> {
         if !self.host_owned() {
-            return Ok(InboundPorts::default());
+            return Ok(BTreeMap::new());
         }
-        let table = table.unwrap_or_default();
-        inbound_table("tailscaleInbound", &table.tcp, &table.udp)
-            .map_err(|err| ApiError::invalid_field("tailscaleInbound", err.to_string()))
+        let mut out = BTreeMap::new();
+        if let Some(table) = single {
+            let ports = inbound_table("tailscaleInbound", &table.tcp, &table.udp)
+                .map_err(|err| ApiError::invalid_field("tailscaleInbound", err.to_string()))?;
+            if !ports.is_empty() {
+                out.insert(DEFAULT_TAILSCALE_ID.to_string(), ports);
+            }
+        }
+        if let Some(tables) = by_id {
+            for (id, table) in tables {
+                let at = format!("tailscaleInbounds.{id}");
+                let ports = inbound_table(&at, &table.tcp, &table.udp)
+                    .map_err(|err| ApiError::invalid_field(at, err.to_string()))?;
+                if ports.is_empty() {
+                    out.remove(&id);
+                } else {
+                    out.insert(id, ports);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Publishes how `ticket`'s commit ended and the controller it leaves listening.

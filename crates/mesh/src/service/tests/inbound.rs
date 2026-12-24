@@ -70,10 +70,8 @@ impl Rig {
     }
 
     async fn node(&self, index: usize) -> Arc<Bridge> {
-        until(|| {
-            lock(&self.bridges).len() > index && self.mesh.inner.active.load().is_phase_running()
-        })
-        .await;
+        until(|| lock(&self.bridges).len() > index && self.mesh.active_slot().is_phase_running())
+            .await;
         lock(&self.bridges)[index].clone()
     }
 

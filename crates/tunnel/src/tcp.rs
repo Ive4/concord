@@ -531,7 +531,10 @@ pub(crate) async fn associate_inner(
         let cx = prepared.dial_cx(&flow, &decision, deadline)?;
         let leaf = decision.leaf.as_ref();
         let hint = prepared.udp_target(&decision);
-        let (session, UdpTarget { addr, exit }) = prepared.via.associate(leaf, &cx, hint).await?;
+        let (session, UdpTarget { addr, exit }) = prepared
+            .via
+            .associate(leaf, &cx, hint, decision.mesh_outbound())
+            .await?;
         let addr = addr.clone();
         Ok::<_, io::Error>((session, UdpTarget { addr, exit }))
     };

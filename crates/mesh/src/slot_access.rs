@@ -103,25 +103,6 @@ impl TailnetSlot {
         )
     }
 
-    pub(crate) fn stopped(
-        tailnet: Tailnet,
-        receipts: DirReceipts,
-        tasks: Tasks,
-        events: watch::Sender<u64>,
-    ) -> Self {
-        Self::with_state(
-            tailnet,
-            SlotPhase::Stopped {
-                authority: Authority::Own,
-                claims: LiveClaims::Settled,
-            },
-            PathBuf::new(),
-            receipts,
-            tasks,
-            events,
-        )
-    }
-
     fn with_state(
         tailnet: Tailnet,
         phase: SlotPhase,
@@ -512,6 +493,10 @@ impl TailnetSlot {
 
     pub(crate) fn has_subnets(&self) -> bool {
         self.0.view.load().has_subnets()
+    }
+
+    pub(crate) fn has_exact_host(&self, host: &str) -> bool {
+        self.0.view.load().has_exact_host(host)
     }
 
     pub(crate) fn completions(&self, host: &str) -> Vec<String> {

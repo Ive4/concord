@@ -2,12 +2,13 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use concord_common::mesh::MeshClaims;
+use concord_common::mesh::{DEFAULT_TAILSCALE_ID, MeshClaims, TAILSCALE};
 #[cfg(test)]
 use concord_common::sync::lock;
 use concord_config::mesh::TailscaleMesh;
 
 use super::{CurrentState, Mesh};
+use crate::multi::outbound_for;
 use crate::remembered::{PendingDirStage, StateFile, SuffixBacking, SuffixStore, read_state_file};
 use crate::service_start::{Staged, StagedToken};
 use crate::slot::{ScopedClaims, StagedGuard, TailnetSlot};
@@ -18,15 +19,16 @@ impl Mesh {
     fn bind_candidate_locked(
         &self,
         current: &CurrentState,
+        id: &str,
         canonical_dir: &Path,
         identity: &NodeIdentity,
         make_store: impl FnOnce() -> Arc<SuffixStore>,
     ) -> (u64, TailnetSlot, Arc<StagedGuard>) {
         let epoch = current.epoch;
         let matching = current
-            .spec
-            .as_ref()
-            .filter(|cur| cur.identity() == identity)
+            .specs
+            .iter()
+            .find(|cur| cur.id() == id && cur.identity() == identity)
             .and_then(|cur| {
                 cur.slot()
                     .stage_lease_if_healthy()
@@ -49,6 +51,7 @@ impl Mesh {
 
     async fn stage_persistent(
         &self,
+        id: &str,
         canonical_dir: &Path,
         identity: &NodeIdentity,
         file: Arc<dyn StateFile>,
@@ -60,6 +63,7 @@ impl Mesh {
                     Ok(store) => {
                         return self.bind_candidate_locked(
                             &current,
+                            id,
                             canonical_dir,
                             identity,
                             || store,
@@ -104,6 +108,7 @@ impl Mesh {
                     ) {
                         return self.bind_candidate_locked(
                             &current,
+                            id,
                             canonical_dir,
                             identity,
                             || store,
@@ -119,6 +124,26 @@ impl Mesh {
     /// store and never touches `dirs`; `Persistent` binds via the versioned directory protocol.
     pub async fn stage(
         self: &Arc<Self>,
+        config: &TailscaleMesh,
+        state_dir: &Path,
+        custom_root_cas: &[Vec<u8>],
+        remembered: Option<Arc<dyn StateFile>>,
+    ) -> io::Result<Staged> {
+        self.stage_account(
+            DEFAULT_TAILSCALE_ID,
+            TAILSCALE,
+            config,
+            state_dir,
+            custom_root_cas,
+            remembered,
+        )
+        .await
+    }
+
+    pub(crate) async fn stage_account(
+        self: &Arc<Self>,
+        id: &str,
+        outbound: &str,
         config: &TailscaleMesh,
         state_dir: &Path,
         custom_root_cas: &[Vec<u8>],
@@ -141,21 +166,32 @@ impl Mesh {
                 let current = self.lock_current();
                 self.bind_candidate_locked(
                     &current,
+                    id,
                     &canonical_dir,
                     &identity,
                     SuffixStore::ephemeral,
                 )
             }
             SuffixBacking::Persistent(file) => {
-                self.stage_persistent(&canonical_dir, &identity, file).await
+                self.stage_persistent(id, &canonical_dir, &identity, file)
+                    .await
             }
         };
+        let outbound_arc: Arc<str> = Arc::from(outbound);
         let claims: Arc<dyn MeshClaims> = Arc::new(ScopedClaims::new(slot.clone()));
-        let outbound = self.outbound_for(slot.clone(), &identity.config);
+        let outbound = outbound_for(
+            slot.clone(),
+            outbound_arc.clone(),
+            &identity.config,
+            self.platform.clone(),
+        );
         Ok(Staged {
             token: StagedToken {
                 owner_id: self.inner.id,
                 epoch,
+                id: id.to_string(),
+                outbound: outbound_arc,
+                auto_claim_ip: config.auto_claim_ip,
                 identity,
                 state_dir: state_dir.to_path_buf(),
                 slot,

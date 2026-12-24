@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
-use concord_common::mesh::{MeshClaims, TAILSCALE};
+use concord_common::mesh::MeshClaims;
 use concord_common::sync::lock;
 use concord_common::{DialEnv, Outbound, SockOpts, Tasks};
 use concord_config::mesh::TailscaleMesh;
@@ -27,6 +27,9 @@ use crate::tunnel::Start;
 pub struct StagedToken {
     pub(crate) owner_id: u64,
     pub(crate) epoch: u64,
+    pub(crate) id: String,
+    pub(crate) outbound: Arc<str>,
+    pub(crate) auto_claim_ip: bool,
     pub(crate) identity: NodeIdentity,
     pub(crate) state_dir: PathBuf,
     pub(crate) slot: TailnetSlot,
@@ -37,6 +40,18 @@ impl StagedToken {
     /// Original (un-canonicalized) state directory path for `HomeDir::create_dir_all`.
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn outbound(&self) -> &str {
+        &self.outbound
+    }
+
+    pub fn auto_claim_ip(&self) -> bool {
+        self.auto_claim_ip
     }
 
     /// Binds runtime dial environment and socket options to this prepared staged candidate.
@@ -65,6 +80,22 @@ pub struct TailscaleSpec {
 }
 
 impl TailscaleSpec {
+    pub fn id(&self) -> &str {
+        &self.token.id
+    }
+
+    pub fn outbound_name(&self) -> &str {
+        &self.token.outbound
+    }
+
+    pub(crate) fn outbound_name_arc(&self) -> Arc<str> {
+        self.token.outbound.clone()
+    }
+
+    pub(crate) fn auto_claim_ip(&self) -> bool {
+        self.token.auto_claim_ip
+    }
+
     pub(crate) fn identity(&self) -> &NodeIdentity {
         &self.token.identity
     }
@@ -114,13 +145,13 @@ impl TailscaleSpec {
 
 /// Target state submitted to `Mesh::reconcile`.
 pub enum ReconcileGoal {
-    /// Remove the tailscale node, clear in-memory suffixes, and publish an empty stopped slot.
     Clear,
     /// Install a staged candidate in stopped state without starting a node.
     ConfigureStopped(TailscaleSpec),
     /// Install (or keep alive) a staged candidate and ensure its node is running.
     EnsureRunning(TailscaleSpec),
-    /// Start the already-installed current spec (used by `Engine::start_listeners`).
+    ConfigureStoppedAll(Vec<TailscaleSpec>),
+    EnsureRunningAll(Vec<TailscaleSpec>),
     StartCurrent,
 }
 
@@ -191,7 +222,7 @@ pub(crate) async fn run_start(task: StartTask) {
         }
     }
     let start = Start {
-        name: Arc::from(TAILSCALE),
+        name: task.spec.outbound_name_arc(),
         config: node_config(&task.spec),
         gen_env: task.gen_env,
         slot: task.spec.slot().clone(),

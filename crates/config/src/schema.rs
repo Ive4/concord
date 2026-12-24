@@ -89,7 +89,7 @@ mod tests {
     const MIHOMO_KEYS: &str = include_str!("../../../schema/mihomo-keys.json");
 
     /// Sections mihomo does not have.
-    const OWN_SECTIONS: [&str; 2] = ["mesh", "mesh.tailscale"];
+    const OWN_SECTIONS: [&str; 3] = ["mesh", "mesh.tailscale", "mesh.tailnets"];
 
     #[test]
     fn every_key_mihomo_decodes_has_a_tier() {

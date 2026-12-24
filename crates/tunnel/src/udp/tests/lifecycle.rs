@@ -3318,7 +3318,15 @@ async fn a_claim_whose_decision_fails_leaves_the_flow_address_alone() {
     let flow = udp_state(target());
     let before = flow.dst_ip;
     let ip = "100.64.0.1".parse().unwrap();
-    let taken = crate::route::take_ip(&flow, &runtime, None, Touch::No, ip, Arc::from("peer"));
+    let taken = crate::route::take_ip(
+        &flow,
+        &runtime,
+        None,
+        Touch::No,
+        ip,
+        Arc::from("peer"),
+        TAILSCALE,
+    );
     assert!(taken.is_err());
     assert_eq!(flow.dst_ip, before);
 }
@@ -3407,7 +3415,7 @@ pub(crate) fn named_state() -> FlowState {
 
 fn claimed(runtime: &Runtime, flow: &FlowState) -> Decision {
     let owner = Arc::from("peer");
-    crate::route::take_ip(flow, runtime, None, Touch::No, held_ip(), owner).unwrap()
+    crate::route::take_ip(flow, runtime, None, Touch::No, held_ip(), owner, TAILSCALE).unwrap()
 }
 
 #[tokio::test]

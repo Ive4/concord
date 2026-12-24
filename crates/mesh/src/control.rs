@@ -129,6 +129,8 @@ impl Digest {
     pub(crate) fn status(&self, login: Option<&MeshLogin>) -> MeshStatus {
         let state = login.map_or_else(|| self.effective_state(), |_| MeshState::NeedsLogin);
         MeshStatus {
+            id: String::new(),
+            outbound: String::new(),
             state,
             login: login.cloned().unwrap_or_default(),
             error: String::new(),

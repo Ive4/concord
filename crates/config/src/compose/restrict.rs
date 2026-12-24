@@ -119,11 +119,18 @@ fn restrict(root: &mut Map, source: Option<&Source>, report: &mut Report) -> Los
         if source.is_some() {
             note(&mut report.removed, text_of(path));
             if matches!(scope, Inbound) && count != 0 {
-                losses.push((at, count));
+                losses.push((at.iter().map(|s| (*s).to_string()).collect(), count));
             }
         } else {
             note(&mut report.host_effects, text_of(path));
         }
+    }
+    let strip_tailnets = match source {
+        None => true,
+        Some(s) => !s.inbounds,
+    };
+    if strip_tailnets {
+        strip_tailnet_inbounds(root, source.is_some(), report, &mut losses);
     }
     if source.is_some_and(|s| !s.system)
         && root
@@ -134,4 +141,49 @@ fn restrict(root: &mut Map, source: Option<&Source>, report: &mut Report) -> Los
         root.remove("tls");
     }
     losses
+}
+
+fn tailnet_inbound_count(map: &Map, value: &Value) -> usize {
+    let open = ["tcp", "udp"].iter().any(|k| {
+        value
+            .get(*k)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    });
+    usize::from(open && map.get("enable") == Some(&Value::Bool(true)))
+}
+
+fn strip_tailnet_inbounds(
+    root: &mut Map,
+    from_source: bool,
+    report: &mut Report,
+    losses: &mut Losses,
+) {
+    let Some(items) = root
+        .get_mut("mesh")
+        .and_then(Value::as_object_mut)
+        .and_then(|mesh| mesh.get_mut("tailnets"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for (index, item) in items.iter_mut().enumerate() {
+        let Some(map) = item.as_object_mut() else {
+            continue;
+        };
+        let Some(value) = map.shift_remove("inbound") else {
+            continue;
+        };
+        let count = tailnet_inbound_count(map, &value);
+        let idx = index.to_string();
+        let path = ["mesh", "tailnets", idx.as_str(), "inbound"];
+        if from_source {
+            note(&mut report.removed, text_of(&path));
+            if count != 0 {
+                losses.push((path.into_iter().map(str::to_string).collect(), count));
+            }
+        } else {
+            note(&mut report.host_effects, text_of(&path));
+        }
+    }
 }

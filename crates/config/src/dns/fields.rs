@@ -1,7 +1,6 @@
 use super::{
     CacheAlgorithm, DnsConfig, IpCidr, Upstream, check_domain, cidr_entry, fallback,
-    only_set_aside, overlay, parse_enhanced, parse_filter_mode, parse_policy, parse_upstream,
-    parse_upstreams,
+    parse_enhanced, parse_filter_mode, parse_policy, parse_upstream, parse_upstreams,
 };
 use crate::Map;
 use crate::error::{ConfigError, Result};
@@ -125,7 +124,7 @@ impl DnsFields {
             None => Ok(FilterFields::default()),
         };
         if let Err(err) = &fallback_filter
-            && asks_fallback(&fallback, &nameserver)
+            && !fallback.is_empty()
         {
             return Err(err.clone());
         }
@@ -225,11 +224,6 @@ impl DnsFields {
     }
 }
 
-/// Whether the load keeps a fallback, the only case in which the filter's keys are read.
-fn asks_fallback(fallback: &[String], nameserver: &[String]) -> bool {
-    !fallback.is_empty() && !only_set_aside(nameserver)
-}
-
 fn default_nameservers(texts: &[String], notes: &mut Vec<Ignored>) -> Result<Vec<Upstream>> {
     if texts.is_empty() {
         return Err(ConfigError::new(
@@ -237,8 +231,7 @@ fn default_nameservers(texts: &[String], notes: &mut Vec<Ignored>) -> Result<Vec
         ));
     }
     let servers = parse_upstreams(texts, "dns.default-nameserver", notes)?;
-    let asked = |(_, text): &(usize, &String)| overlay(text).is_none();
-    for (index, text) in texts.iter().enumerate().filter(asked) {
+    for (index, text) in texts.iter().enumerate() {
         if !parse_upstream(text)?.is_pure_ip() {
             return Err(ConfigError::new(format!(
                 "dns.default-nameserver[{index}]: default nameserver should be pure IP: {text}"

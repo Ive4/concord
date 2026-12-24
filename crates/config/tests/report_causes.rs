@@ -91,16 +91,6 @@ fn trigger(cause: Cause) -> (&'static str, &'static str, &'static [Platform]) {
             "hosts.a.test",
             EVERYWHERE,
         ),
-        Cause::DnsUpstreamSkipped => (
-            "dns:\n  nameserver: ['ts://node', 8.8.8.8]\n",
-            "dns.nameserver[0]",
-            EVERYWHERE,
-        ),
-        Cause::DnsFallbackDropped => (
-            "dns:\n  nameserver: ['ts://node']\n  fallback: [8.8.8.8]\n",
-            "dns.fallback",
-            EVERYWHERE,
-        ),
         Cause::DhcpAsSystem => (
             "dns:\n  enable: true\n  nameserver: ['dhcp://en0']\n",
             "dns.nameserver",

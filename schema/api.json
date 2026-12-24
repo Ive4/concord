@@ -724,6 +724,17 @@
       }
     },
     {
+      "name": "mesh.list",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/MeshParams"
+      },
+      "result": {
+        "$ref": "#/$defs/MeshListResult"
+      }
+    },
+    {
       "name": "mesh.status",
       "kind": "unary",
       "exec": "concurrent",
@@ -2085,6 +2096,15 @@
                       "type": "null"
                     }
                   ]
+                },
+                "tailscaleInbounds": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "additionalProperties": {
+                    "$ref": "#/$defs/TailscaleInbound"
+                  }
                 }
               },
               "required": [
@@ -2143,6 +2163,15 @@
                       "type": "null"
                     }
                   ]
+                },
+                "tailscaleInbounds": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "additionalProperties": {
+                    "$ref": "#/$defs/TailscaleInbound"
+                  }
                 }
               },
               "required": [
@@ -2202,6 +2231,15 @@
                       "type": "null"
                     }
                   ]
+                },
+                "tailscaleInbounds": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "additionalProperties": {
+                    "$ref": "#/$defs/TailscaleInbound"
+                  }
                 }
               },
               "required": [
@@ -2574,6 +2612,15 @@
             }
           ],
           "description": "The ports tailnet peers may reach on this device's loopback, whole: absent opens\nnone. A core a host drives takes them from here only, never from the profile."
+        },
+        "tailscaleInbounds": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/TailscaleInbound"
+          }
         }
       },
       "required": [
@@ -5734,6 +5781,12 @@
       "properties": {
         "network": {
           "$ref": "#/$defs/MeshNetwork"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -5747,11 +5800,31 @@
       ],
       "description": "The kind of network a `mesh.*` call is about."
     },
+    "MeshListResult": {
+      "type": "object",
+      "properties": {
+        "accounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MeshStatus"
+          }
+        }
+      },
+      "required": [
+        "accounts"
+      ]
+    },
     "MeshStatus": {
       "type": "object",
       "properties": {
         "network": {
           "$ref": "#/$defs/MeshNetwork"
+        },
+        "id": {
+          "type": "string"
+        },
+        "outbound": {
+          "type": "string"
         },
         "state": {
           "$ref": "#/$defs/MeshState"
@@ -5970,6 +6043,12 @@
         "network": {
           "$ref": "#/$defs/MeshNetwork"
         },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "credit": {
           "type": [
             "integer",
@@ -6009,6 +6088,12 @@
         "network": {
           "$ref": "#/$defs/MeshNetwork"
         },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "exitNode": {
           "type": "string",
           "description": "A peer's address or name, `auto:any`, or empty for none."
@@ -6025,6 +6110,12 @@
       "properties": {
         "network": {
           "$ref": "#/$defs/MeshNetwork"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "addr": {
           "type": "string",

@@ -259,9 +259,9 @@ pub(crate) struct Applied {
     pub fell_back: bool,
     pub inbounds: crate::inbounds::Inbounds,
     pub inbound_tls: Option<Arc<dyn concord_inbound::TlsDialer>>,
-    pub mesh: Option<concord_mesh::TailscaleSpec>,
-    /// The ports of the node's addresses that lead to the device's loopback.
-    pub peer_ports: concord_common::mesh::InboundPorts,
+    pub mesh: Vec<concord_mesh::TailscaleSpec>,
+    /// The ports of each account's addresses that lead to the device's loopback.
+    pub peer_ports: std::collections::BTreeMap<String, concord_common::mesh::InboundPorts>,
     pub stop: CancellationToken,
     /// What the listeners' servers keep across reloads; the next config builds from it.
     pub carried: crate::inbounds::Carried,
@@ -522,7 +522,10 @@ pub(crate) async fn build(
 
     let sniffer = Arc::new(sniffer_of(&profile.sniffer, rules.as_ref())?);
     let env = dial_env(shared, &globals, &profile, &dns, &opts);
-    let mesh_outbound = staged_mesh.as_ref().map(|staged| staged.outbound.clone());
+    let mesh_outbounds = staged_mesh
+        .as_ref()
+        .map(|staged| staged.outbounds.clone())
+        .unwrap_or_default();
     let (profile, outbounds) = build_outbounds(
         shared,
         home,
@@ -531,12 +534,12 @@ pub(crate) async fn build(
         env,
         dns.outside_mesh(),
         &trust,
-        mesh_outbound,
+        mesh_outbounds,
         options.default_test_url(),
     )
     .await?;
     let nodes = outbounds.env().nodes.clone();
-    let mesh_spec = tailscale_spec(shared, home, &profile, staged_mesh, &dns, nodes)?;
+    let mesh_specs = tailscale_specs(shared, home, &profile, staged_mesh, &dns, nodes)?;
 
     let warnings = ConfigWarnings::new(&profile, &outbounds);
     log_warnings(&warnings.read());
@@ -575,7 +578,7 @@ pub(crate) async fn build(
         tun: profile.tun,
         ntp: profile.ntp,
         general: profile.general,
-        mesh: mesh_spec,
+        mesh: mesh_specs,
         external_ui: None,
         peer_ports: Default::default(),
         stop: CancellationToken::new(),
@@ -704,7 +707,7 @@ async fn build_outbounds(
     env_factory: EnvFactory,
     outside_mesh: Arc<dyn concord_common::HostResolver>,
     trust: &Arc<TrustStore>,
-    mesh_outbound: Option<Arc<dyn concord_common::Outbound>>,
+    extra_builtins: Vec<Arc<dyn concord_common::Outbound>>,
     default_url: concord_common::TestUrl,
 ) -> Result<(Profile, Arc<Outbounds>), ApplyError> {
     let clock = shared.clock.clone();
@@ -717,7 +720,6 @@ async fn build_outbounds(
     ctx.naive_h2_windows = shared.host.resources.naive_h2_windows;
     ctx.h2_windows = shared.host.resources.h2_windows;
     ctx.tcp_buffers = shared.host.resources.tcp_buffers;
-    let extra_builtins: Vec<_> = mesh_outbound.into_iter().collect();
     let deps = GroupDeps {
         selections,
         env: env_factory,
@@ -752,7 +754,7 @@ fn user_agent(general: &General) -> String {
 mod env;
 pub(crate) mod external_ui;
 mod profile;
-use env::{dial_env, stage_mesh, tailscale_spec};
+use env::{dial_env, stage_mesh, tailscale_specs};
 pub(crate) use profile::{
     Read, Source, ToSave, host_text, load, profile_digest, read_profile, save_profile,
 };

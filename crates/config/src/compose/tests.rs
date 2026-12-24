@@ -1023,3 +1023,124 @@ fn fill_then_append_keeps_dns_overrides_and_precedes_module_replacement() {
     );
     assert_eq!(servers(enabled, false, true), ["8.8.8.8"]);
 }
+
+#[test]
+fn tailnets_inbounds_are_stripped_from_untrusted_sources_and_withheld_host_effects() {
+    let yaml = "mesh:\n  tailnets:\n    - {id: work, enable: true, inbound: {tcp: [22]}}\n    - {id: lab, enable: false, inbound: {udp: [53]}}\n";
+    let mut doc = document(yaml);
+    let mut report = Report::default();
+    let losses = restrict_source(&mut doc.root, &untrusted(), &mut report);
+    assert_eq!(
+        report.removed,
+        ["/mesh/tailnets/0/inbound", "/mesh/tailnets/1/inbound"]
+    );
+    assert!(doc.root["mesh"]["tailnets"][0].get("inbound").is_none());
+    assert!(doc.root["mesh"]["tailnets"][1].get("inbound").is_none());
+    apply_patch(&mut doc, &patch(json!([])), losses, &mut report).unwrap();
+    assert_eq!(report.inbounds, 1);
+
+    let mut doc = document(yaml);
+    let mut report = Report::default();
+    withhold_host_effects(&mut doc.root, &mut report);
+    assert_eq!(
+        report.host_effects,
+        ["/mesh/tailnets/0/inbound", "/mesh/tailnets/1/inbound"]
+    );
+    assert!(doc.root["mesh"]["tailnets"][0].get("inbound").is_none());
+    assert!(doc.root["mesh"]["tailnets"][1].get("inbound").is_none());
+}
+
+#[test]
+fn tailnets_entries_keep_string_outbounds_and_resolve_nested_references() {
+    let entries = json!([
+        {"op": "replace", "path": "/mesh", "value": {"tailnets": [
+            {
+                "id": "default",
+                "outbound": "TAILSCALE",
+                "enable": true,
+                "state-dir": "tailscale",
+                "dialer-proxy": {"outbound": ["Gone"], "otherwise": "DIRECT"},
+            },
+            {
+                "id": "work",
+                "outbound": "TAILSCALE-WORK",
+                "enable": true,
+                "state-dir": "tailscale/work",
+            },
+        ]}},
+        {"op": "append", "path": "/rules", "value": [
+            {"rule": "DOMAIN,work.example", "outbound": ["TAILSCALE-WORK"], "otherwise": "REJECT"},
+        ]},
+    ]);
+    let (doc, _) = patched("rules: []\n", entries).unwrap();
+    assert_eq!(
+        root_of(&doc)["mesh"]["tailnets"][0]["outbound"],
+        "TAILSCALE"
+    );
+    assert_eq!(
+        root_of(&doc)["mesh"]["tailnets"][0]["dialer-proxy"],
+        "DIRECT"
+    );
+    assert_eq!(
+        doc.rules.as_ref().unwrap(),
+        &["DOMAIN,work.example,TAILSCALE-WORK"]
+    );
+    let raw = RawConfig::from_document(doc).unwrap();
+    let profile = crate::load_raw(raw, &crate::LoadOptions::default()).unwrap();
+    assert!(
+        profile
+            .warnings()
+            .iter()
+            .all(|warning| warning.code() != "unknown_key"),
+        "{:?}",
+        profile.warnings()
+    );
+    assert_eq!(profile.mesh.accounts().len(), 2);
+
+    let (doc, _) = patched(
+        "rules: []\n",
+        json!([
+            {"op": "replace", "path": "/mesh", "value": {"tailnets": [
+                {"id": "default", "outbound": "TAILSCALE", "enable": true, "state-dir": "tailscale"},
+            ]}},
+            {"op": "replace", "path": "/mesh/tailnets/0/outbound", "value": "TAILSCALE-MAIN"},
+            {"op": "merge", "path": "/mesh/tailnets/0", "value": {
+                "hostname": "laptop",
+                "dialer-proxy": {"outbound": ["Gone"], "otherwise": "DIRECT"},
+            }},
+            {"op": "append", "path": "/mesh/tailnets", "value": [
+                {"id": "work", "outbound": "TAILSCALE-WORK", "enable": true, "state-dir": "tailscale/work"},
+            ]},
+            {"op": "append", "path": "/rules", "value": [
+                {"rule": "DOMAIN,main.example", "outbound": ["TAILSCALE-MAIN"], "otherwise": "REJECT"},
+            ]},
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        root_of(&doc)["mesh"]["tailnets"][0]["outbound"],
+        "TAILSCALE-MAIN"
+    );
+    assert_eq!(
+        root_of(&doc)["mesh"]["tailnets"][0]["dialer-proxy"],
+        "DIRECT"
+    );
+    assert_eq!(
+        root_of(&doc)["mesh"]["tailnets"][1]["outbound"],
+        "TAILSCALE-WORK"
+    );
+    assert_eq!(
+        doc.rules.as_ref().unwrap(),
+        &["DOMAIN,main.example,TAILSCALE-MAIN"]
+    );
+    let raw = RawConfig::from_document(doc).unwrap();
+    let profile = crate::load_raw(raw, &crate::LoadOptions::default()).unwrap();
+    assert!(
+        profile
+            .warnings()
+            .iter()
+            .all(|warning| warning.code() != "unknown_key"),
+        "{:?}",
+        profile.warnings()
+    );
+}

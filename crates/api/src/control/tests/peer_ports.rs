@@ -277,3 +277,46 @@ async fn a_controller_replayed_without_its_secret_holds_no_port() {
         .unwrap();
     rig.control.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tailscale_inbounds_validates_and_admits_per_account() {
+    let rig = Rig::new(false).await;
+    let yaml = "mesh:\n  tailnets:\n    - {id: work, enable: true, ephemeral: true}\n    - {id: home, enable: true, ephemeral: true}\n";
+    std::fs::write(rig.home.path().join("config.yaml"), yaml).unwrap();
+    let bad = ApplySetup {
+        tailscale_inbounds: Some(std::collections::BTreeMap::from([(
+            "work".to_string(),
+            TailscaleInbound {
+                tcp: vec![1],
+                udp: Vec::new(),
+            },
+        )])),
+        ..ApplySetup::default()
+    };
+    let err = rig
+        .control
+        .config_apply_as(Origin::Host, whole_with(rig.home.path(), bad))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("tailscaleInbounds.work.tcp"),
+        "{}",
+        err.message
+    );
+
+    let ok = ApplySetup {
+        tailscale_inbounds: Some(std::collections::BTreeMap::from([(
+            "work".to_string(),
+            TailscaleInbound {
+                tcp: vec![22],
+                udp: Vec::new(),
+            },
+        )])),
+        ..ApplySetup::default()
+    };
+    rig.control
+        .config_apply_as(Origin::Host, whole_with(rig.home.path(), ok))
+        .await
+        .unwrap();
+    rig.control.shutdown().await;
+}

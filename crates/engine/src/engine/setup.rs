@@ -9,7 +9,7 @@ struct Plan {
     recipe: Option<Arc<InForce>>,
     selected: BTreeMap<String, String>,
     options: CoreOptions,
-    inbound: concord_common::mesh::InboundPorts,
+    inbound: BTreeMap<String, concord_common::mesh::InboundPorts>,
     /// What patches set over the profile since it was accepted.
     patch: GeneralPatch,
     accept: Accept,
@@ -78,7 +78,12 @@ impl Plan {
                 header.settings.controller = crate::accepted::SavedController::closed();
             }
             header.settings.general = self.patch.clone();
-            header.inbound = self.inbound.clone();
+            header.inbound = self
+                .inbound
+                .get(concord_common::mesh::DEFAULT_TAILSCALE_ID)
+                .cloned()
+                .unwrap_or_default();
+            header.inbounds = self.inbound.clone();
         }
         (standalone && (withheld || !loads)).then(|| previous.filter(|_| !withheld))
     }
@@ -89,7 +94,7 @@ pub(super) type HeldTarget = tokio::sync::OwnedMutexGuard<Option<crate::accepted
 
 /// What a host's request says of the ports peers may reach and of its controller.
 type Host<'a> = (
-    &'a concord_common::mesh::InboundPorts,
+    BTreeMap<String, concord_common::mesh::InboundPorts>,
     &'a crate::accepted::ControllerPatch,
 );
 
@@ -182,7 +187,7 @@ impl Engine {
         let standalone = self.profile_controller.load(Ordering::Relaxed);
         let previous = state.as_ref();
         let replay = matches!(requested, Requested::Replay(_));
-        let host = (&admission.host_ports, &admission.host_controller);
+        let host = (admission.resolved_host_ports(), &admission.host_controller);
         let request = (requested, selected, &options, host);
         let (mut plan, held) = self.plan_held(&home, standalone, request).await?;
         let controller = plan.settle(previous, standalone, loads);
@@ -357,7 +362,7 @@ impl Engine {
             recipe: recipe.map(Arc::new),
             selected,
             options: self.merge_options(options),
-            inbound: host_ports.clone(),
+            inbound: host_ports,
             patch,
             accept: Accept::Own,
         };
@@ -438,7 +443,16 @@ impl Engine {
                 mitm_trusted_ca: options.mitm_trusted_ca.clone(),
                 ..settings.options.clone()
             },
-            inbound: header.inbound.clone(),
+            inbound: if !header.inbounds.is_empty() {
+                header.inbounds.clone()
+            } else if !header.inbound.is_empty() {
+                BTreeMap::from([(
+                    concord_common::mesh::DEFAULT_TAILSCALE_ID.to_string(),
+                    header.inbound.clone(),
+                )])
+            } else {
+                BTreeMap::new()
+            },
             patch: settings.general.clone(),
             accept: Accept::Replay(
                 Target {
@@ -468,6 +482,14 @@ impl Engine {
         let (tcp, udp) = &legacy.tailscale_inbound;
         let inbound = crate::inbound_table("legacy.tailscaleInbound", tcp, udp)
             .map_err(|err| Failure::InvalidArguments(err.to_string()))?;
+        let inbound = if inbound.is_empty() {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(
+                concord_common::mesh::DEFAULT_TAILSCALE_ID.to_string(),
+                inbound,
+            )])
+        };
         if let crate::accepted::Unreadable::Damaged(reason) = unreadable {
             tracing::warn!("the saved apply cannot be read, so the legacy setup runs: {reason}");
         }

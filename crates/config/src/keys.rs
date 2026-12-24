@@ -64,8 +64,9 @@ pub const FALLBACK_FILTER_TIERS: Tiers = tiers(FALLBACK_FILTER, &[], &[], &[]);
 pub const TUN: Tiers = tiers(TUN_T0, TUN_T1, TUN_T2, TUN_INERT);
 pub const SNIFFER: Tiers = tiers(SNIFFER_T0, SNIFFER_T1, SNIFFER_T2, &[]);
 pub const NTP: Tiers = tiers(NTP_KEYS, &[], &[], &[]);
-pub const MESH: Tiers = tiers(&[], &["tailscale"], &[], &[]);
+pub const MESH: Tiers = tiers(&[], &["tailscale", "tailnets"], &[], &[]);
 pub const MESH_TAILSCALE: Tiers = tiers(&[], MESH_TAILSCALE_KEYS, &[], &[]);
+pub const MESH_TAILNETS: Tiers = tiers(&[], MESH_TAILNET_KEYS, &[], &[]);
 pub const GEOX: Tiers = tiers(GEOX_KEYS, &[], &[], GEOX_INERT);
 pub const PROFILE: Tiers = tiers(
     &["store-fake-ip", "store-selected"],
@@ -117,7 +118,7 @@ pub const GROUP_T0: &[&str] = &[
     "hash-key",
 ];
 
-pub const SECTIONS: [(&str, &Tiers); 10] = [
+pub const SECTIONS: [(&str, &Tiers); 11] = [
     ("", &TOP),
     ("dns", &DNS),
     ("dns.fallback-filter", &FALLBACK_FILTER_TIERS),
@@ -126,6 +127,7 @@ pub const SECTIONS: [(&str, &Tiers); 10] = [
     ("ntp", &NTP),
     ("mesh", &MESH),
     ("mesh.tailscale", &MESH_TAILSCALE),
+    ("mesh.tailnets", &MESH_TAILNETS),
     ("geox-url", &GEOX),
     ("profile", &PROFILE),
 ];
@@ -327,6 +329,26 @@ pub const MESH_TAILSCALE_KEYS: &[&str] = &[
     "state-dir",
     "ephemeral",
     "accept-routes",
+    "auto-claim-ip",
+    "exit-node",
+    "exit-node-allow-lan-access",
+    "dialer-proxy",
+    "interface-name",
+    "routing-mark",
+    "inbound",
+];
+
+pub const MESH_TAILNET_KEYS: &[&str] = &[
+    "id",
+    "outbound",
+    "enable",
+    "hostname",
+    "auth-key",
+    "control-url",
+    "state-dir",
+    "ephemeral",
+    "accept-routes",
+    "auto-claim-ip",
     "exit-node",
     "exit-node-allow-lan-access",
     "dialer-proxy",

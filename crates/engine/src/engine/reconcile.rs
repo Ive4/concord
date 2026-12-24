@@ -146,16 +146,15 @@ impl Engine {
         &self,
         applied: &Applied,
     ) -> Result<concord_mesh::MeshPlan, concord_mesh::Stale> {
-        let goal = match applied.mesh.clone() {
-            None => concord_mesh::ReconcileGoal::Clear,
-            Some(spec) if self.is_running() => concord_mesh::ReconcileGoal::EnsureRunning(spec),
-            Some(spec) => concord_mesh::ReconcileGoal::ConfigureStopped(spec),
+        let goal = if applied.mesh.is_empty() {
+            concord_mesh::ReconcileGoal::Clear
+        } else if self.is_running() {
+            concord_mesh::ReconcileGoal::EnsureRunningAll(applied.mesh.clone())
+        } else {
+            concord_mesh::ReconcileGoal::ConfigureStoppedAll(applied.mesh.clone())
         };
         let plan = self.shared.mesh.prepare(goal).await?;
-        Ok(plan.with_inbound(concord_mesh::Inbound {
-            ports: applied.peer_ports.clone(),
-            handler: self.shared.peer_handler.clone(),
-        }))
+        Ok(plan.with_inbounds(applied.peer_ports.clone(), self.shared.peer_handler.clone()))
     }
 
     pub(super) fn apply_mesh(plan: concord_mesh::MeshPlan) {
@@ -188,7 +187,7 @@ impl Engine {
     pub(super) async fn start_admitted(&self, state: &Option<Applied>) {
         self.set_running(true);
         if let Some(applied) = state.as_ref() {
-            if applied.mesh.is_some() {
+            if !applied.mesh.is_empty() {
                 let _ = self
                     .shared
                     .mesh

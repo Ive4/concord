@@ -45,6 +45,7 @@ pub struct Runtime {
     pub platform: Arc<dyn Platform>,
     pub scripts: Arc<dyn ScriptHooks>,
     pub mesh: Option<Arc<dyn MeshClaims>>,
+    pub mesh_outbounds: Arc<[Arc<str>]>,
     /// What the core's own connections resolve with: `dns` without its scripts.
     inner_dns: Arc<dyn HostResolver>,
     /// What the joined network's own connections resolve with, which asks the network nothing.
@@ -82,6 +83,10 @@ impl Runtime {
     fn seated(parts: Parts, seated: &Weak<Runtime>) -> Runtime {
         parts.upstreams.seat(seated);
         let mesh = parts.outbounds.env().mesh.clone();
+        let mesh_outbounds: Arc<[Arc<str>]> = mesh
+            .as_deref()
+            .map(|mesh| mesh.outbound_names().into())
+            .unwrap_or_default();
         Runtime {
             program: parts.program,
             outbounds: parts.outbounds,
@@ -93,6 +98,7 @@ impl Runtime {
             platform: parts.platform,
             scripts: parts.scripts,
             mesh,
+            mesh_outbounds,
             upstreams: parts.upstreams,
             live: ArcSwap::from_pointee(parts.live),
             owner_cache: OwnerCache::default(),

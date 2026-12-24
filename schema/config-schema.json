@@ -394,7 +394,8 @@
   "mesh": {
     "t0": [],
     "t1": [
-      "tailscale"
+      "tailscale",
+      "tailnets"
     ],
     "t2": [],
     "inert": [],
@@ -410,6 +411,7 @@
       "state-dir",
       "ephemeral",
       "accept-routes",
+      "auto-claim-ip",
       "exit-node",
       "exit-node-allow-lan-access",
       "dialer-proxy",
@@ -422,6 +424,30 @@
     "defaults": {
       "enable": false
     }
+  },
+  "mesh.tailnets": {
+    "t0": [],
+    "t1": [
+      "id",
+      "outbound",
+      "enable",
+      "hostname",
+      "auth-key",
+      "control-url",
+      "state-dir",
+      "ephemeral",
+      "accept-routes",
+      "auto-claim-ip",
+      "exit-node",
+      "exit-node-allow-lan-access",
+      "dialer-proxy",
+      "interface-name",
+      "routing-mark",
+      "inbound"
+    ],
+    "t2": [],
+    "inert": [],
+    "defaults": {}
   },
   "geox-url": {
     "t0": [

@@ -46,6 +46,12 @@ pub(crate) struct Header {
     pub(crate) selection: BTreeMap<String, String>,
     #[serde(default, with = "Inbound")]
     pub(crate) inbound: InboundPorts,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "inbound_map"
+    )]
+    pub(crate) inbounds: BTreeMap<String, InboundPorts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recipe: Option<concord_config::compose::Recipe>,
 }
@@ -266,6 +272,63 @@ struct Inbound {
     udp: BTreeSet<u16>,
 }
 
+mod inbound_map {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use concord_common::mesh::InboundPorts;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        #[serde(default)]
+        tcp: BTreeSet<u16>,
+        #[serde(default)]
+        udp: BTreeSet<u16>,
+    }
+
+    pub fn serialize<S>(
+        map: &BTreeMap<String, InboundPorts>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let out: BTreeMap<&String, Entry> = map
+            .iter()
+            .map(|(id, ports)| {
+                (
+                    id,
+                    Entry {
+                        tcp: ports.tcp.clone(),
+                        udp: ports.udp.clone(),
+                    },
+                )
+            })
+            .collect();
+        out.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<String, InboundPorts>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = BTreeMap::<String, Entry>::deserialize(deserializer)?;
+        Ok(raw
+            .into_iter()
+            .map(|(id, entry)| {
+                (
+                    id,
+                    InboundPorts {
+                        tcp: entry.tcp,
+                        udp: entry.udp,
+                    },
+                )
+            })
+            .collect())
+    }
+}
+
 impl Header {
     /// What a host's apply settles on before its profile is read: no body, and nothing patched.
     pub(crate) fn new(
@@ -287,6 +350,7 @@ impl Header {
             },
             selection,
             inbound: InboundPorts::default(),
+            inbounds: BTreeMap::new(),
             recipe: None,
         }
     }

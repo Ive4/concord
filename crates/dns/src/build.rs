@@ -153,8 +153,13 @@ impl<'a> Builder<'a> {
             }
             UpstreamScheme::System | UpstreamScheme::Dhcp(_) => self.system_client(),
             UpstreamScheme::Rcode(code) => Arc::new(RcodeClient::new(rcode_of(*code), &up.host)),
-            UpstreamScheme::EasyTier => {
-                Arc::new(NodeClient::new(&up.host, Arc::clone(&self.shared)))
+            UpstreamScheme::EasyTier => Arc::new(NodeClient::new(
+                "easytier",
+                &up.host,
+                Arc::clone(&self.shared),
+            )),
+            UpstreamScheme::Tailscale => {
+                Arc::new(NodeClient::new("ts", &up.host, Arc::clone(&self.shared)))
             }
             UpstreamScheme::Quic => Arc::new(
                 DoqClient::new(up.host.clone(), up.port, connector, &params)

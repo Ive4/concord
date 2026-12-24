@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use concord_common::addr::{unmap, unmap_socket};
 use concord_common::error::context;
-use concord_common::mesh::{Refused, TAILSCALE, same_name};
+use concord_common::mesh::{Refused, same_name};
 use concord_common::packet::{UdpIp, UdpTarget};
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, HostResolver, Initiator, IpVersion, LookupIps, Outbound,
@@ -359,7 +359,7 @@ impl Outbound for TailscaleOutbound {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        cx.admits(TAILSCALE)?;
+        cx.admits(&self.info.name)?;
         let deadline = dial_deadline(cx);
         let mut claims = DialClaims::routed(cx, dst);
         loop {
@@ -439,7 +439,7 @@ impl Outbound for TailscaleOutbound {
         }
         let deadline = dial_deadline(cx);
         let resolved = async {
-            cx.admits(TAILSCALE)?;
+            cx.admits(&self.info.name)?;
             let first = held.map_err(|_| Denied::Refused.error(&dst))?;
             let mut claims = DialClaims::MeshName;
             let raw = lookup_held_name(&self.slot, host, deadline, &mut claims, first, || {
@@ -464,6 +464,16 @@ impl Outbound for TailscaleOutbound {
     fn link_changed(&self) {
         self.slot.link_changed(&*self.platform);
     }
+
+    async fn exchange_dns(&self, cx: &DialCx<'_>, query: &[u8]) -> Option<io::Result<Vec<u8>>> {
+        Some(
+            async {
+                cx.admits(&self.info.name)?;
+                self.slot.query_dns_direct(query, dial_deadline(cx)).await
+            }
+            .await,
+        )
+    }
 }
 
 impl TailscaleOutbound {
@@ -475,7 +485,7 @@ impl TailscaleOutbound {
     ) -> io::Result<(Arc<dyn PacketSession>, UdpTarget<&'a Address>)> {
         let hint = target.addr;
         let mut claims = DialClaims::routed(cx, hint);
-        cx.admits(TAILSCALE)?;
+        cx.admits(&self.info.name)?;
         let deadline = dial_deadline(cx);
         let (mut permit, ip, exit) = match hint {
             Address::Socket(addr) => {
@@ -595,6 +605,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use concord_common::mesh::TAILSCALE;
     use concord_common::sync::lock;
     use concord_common::{
         DialEnv, HostResolver, Initiator, LookupIps, OutboundInfo, OutboundKind, PacketBuf,

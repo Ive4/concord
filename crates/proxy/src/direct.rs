@@ -50,7 +50,7 @@ impl Outbound for Direct {
         if let Some(policy) = cx.env.mesh_policy(dst) {
             let mut inner = cx.enter(&self.info.name)?;
             (inner.reached, inner.carrier) = (cx.reached, cx.carrier);
-            return cx.env.nodes.dial_via(policy, &inner, dst).await;
+            return cx.env.nodes.dial_via(&policy, &inner, dst).await;
         }
         if let (Some(guard), Some((src, arrived_at))) = (&self.loopback, cx.inbound) {
             guard.check_flow(src, arrived_at)?;

@@ -133,7 +133,7 @@ impl Recipe {
     }
 }
 
-type Losses = Vec<(&'static [&'static str], usize)>;
+type Losses = Vec<(Vec<String>, usize)>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {

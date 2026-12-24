@@ -36,6 +36,10 @@ impl FrozenClaims {
         self.layers.iter().any(|snap| snap.claims.name(host)) || under_any(host, &self.names)
     }
 
+    pub(crate) fn has_exact_host(&self, host: &str) -> bool {
+        self.layers.iter().any(|snap| snap.claims.has_host(host))
+    }
+
     fn holds_by(&self, ip: IpAddr, held: Held) -> Option<Arc<str>> {
         self.layers.iter().find_map(|snap| held(&snap.claims, ip))
     }
@@ -645,6 +649,15 @@ impl PublishedView {
                 self.snapshot.claims.has_subnets() || frozen.has_subnets()
             }
             Authority::Frozen(frozen) => frozen.has_subnets(),
+        }
+    }
+
+    pub(crate) fn has_exact_host(&self, host: &str) -> bool {
+        let live = self.snapshot.claims.has_host(host);
+        match &self.authority {
+            Authority::Own => live && self.claims != ClaimsState::PendingRestart,
+            Authority::Guarded { frozen, .. } => live || frozen.has_exact_host(host),
+            Authority::Frozen(frozen) => frozen.has_exact_host(host),
         }
     }
 

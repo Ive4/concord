@@ -74,10 +74,10 @@ pub(crate) struct MatchedRule {
 
 /// What the joined network took the flow for.
 pub(crate) enum MeshClaim {
-    /// The address dialed and reported.
-    Addr(IpAddr),
-    /// The name, which only the network may answer.
-    Name(Arc<str>),
+    /// The address dialed and reported, and the owning mesh outbound.
+    Addr { ip: IpAddr, outbound: Arc<str> },
+    /// The name, which only the network may answer, and the owning mesh outbound.
+    Name { name: Arc<str>, outbound: Arc<str> },
 }
 
 pub(crate) struct Decision {
@@ -113,8 +113,10 @@ impl Decision {
     /// that is the name it took, kept a name so that only the network answers it.
     pub(crate) fn claimed_target(&self, flow: &FlowState) -> Option<Address> {
         match &self.claim {
-            Some(MeshClaim::Addr(ip)) => Some(Address::Socket(SocketAddr::new(*ip, flow.port))),
-            Some(MeshClaim::Name(name)) => {
+            Some(MeshClaim::Addr { ip, .. }) => {
+                Some(Address::Socket(SocketAddr::new(*ip, flow.port)))
+            }
+            Some(MeshClaim::Name { name, .. }) => {
                 let host = flow.host.as_ref().filter(|host| same_name(host, name))?;
                 Some(Address::Domain(host.clone(), flow.port))
             }
@@ -124,15 +126,24 @@ impl Decision {
 
     pub(crate) fn claimed_ip(&self) -> Option<IpAddr> {
         match self.claim {
-            Some(MeshClaim::Addr(ip)) => Some(ip),
+            Some(MeshClaim::Addr { ip, .. }) => Some(ip),
             _ => None,
         }
     }
 
     pub(crate) fn claimed_name(&self) -> Option<&str> {
         match &self.claim {
-            Some(MeshClaim::Name(name)) => Some(name),
+            Some(MeshClaim::Name { name, .. }) => Some(name),
             _ => None,
+        }
+    }
+
+    pub(crate) fn mesh_outbound(&self) -> Option<&str> {
+        match &self.claim {
+            Some(MeshClaim::Addr { outbound, .. } | MeshClaim::Name { outbound, .. }) => {
+                Some(outbound)
+            }
+            None => None,
         }
     }
 
@@ -324,14 +335,18 @@ async fn decide(
 
     if let Some(mesh) = runtime.mesh_for(flow) {
         if let Some(host) = flow.rule_host()
-            && let Some(owner) = route_mesh_name(host, mesh).await?
+            && let Some((owner, outbound)) = route_mesh_name(host, mesh).await?
         {
-            let mut decision = mesh_decision(flow, runtime, host_key, touch, owner.clone())?;
-            decision.claim = Some(MeshClaim::Name(owner));
+            let mut decision =
+                mesh_decision(flow, runtime, host_key, touch, owner.clone(), &outbound)?;
+            decision.claim = Some(MeshClaim::Name {
+                name: owner,
+                outbound,
+            });
             return Ok(decision);
         }
-        if let Some((ip, owner)) = held_ip(flow, mesh) {
-            return take_ip(flow, runtime, host_key, touch, ip, owner);
+        if let Some((ip, owner, outbound)) = held_ip(flow, mesh) {
+            return take_ip(flow, runtime, host_key, touch, ip, owner, &outbound);
         }
     }
 
@@ -344,11 +359,20 @@ async fn decide(
     match_rules(flow, runtime, touch, host_key).await
 }
 
-async fn route_mesh_name(host: &str, mesh: &dyn MeshClaims) -> io::Result<Option<Arc<str>>> {
+async fn route_mesh_name(
+    host: &str,
+    mesh: &dyn MeshClaims,
+) -> io::Result<Option<(Arc<str>, Arc<str>)>> {
     match resolve_name_claim(mesh, host, DNS_TIMEOUT).await {
-        // T4 (§13.7 ⑨): a tailnet name that stays Unsettled/Guarded past DNS_TIMEOUT routes to
-        // TAILSCALE (fail-closed) rather than leaking to DIRECT/MATCH.
-        NameClaimOutcome::Claimed | NameClaimOutcome::TimedOut => Ok(Some(Arc::from(host))),
+        // A tailnet name that stays Unsettled/Guarded past DNS_TIMEOUT routes fail-closed to its
+        // owning outbound rather than leaking to DIRECT/MATCH.
+        NameClaimOutcome::Claimed | NameClaimOutcome::TimedOut => {
+            let outbound = mesh
+                .outbound_for_name(host)
+                .or_else(|| mesh.outbound_names().into_iter().next())
+                .unwrap_or_else(|| Arc::from(TAILSCALE));
+            Ok(Some((Arc::from(host), outbound)))
+        }
         NameClaimOutcome::Withdrawn => Err(Refused::error(
             io::ErrorKind::NotConnected,
             "tailnet claim was withdrawn during handover",
@@ -360,15 +384,15 @@ async fn route_mesh_name(host: &str, mesh: &dyn MeshClaims) -> io::Result<Option
 /// The peer or route that holds the flow's address. A flow with only a name outside the
 /// network is not looked up for it: the rules' lookup, or the answer a DIRECT attempt is sent
 /// to (`target::prepare`), is judged instead.
-fn held_ip(flow: &FlowState, mesh: &dyn MeshClaims) -> Option<(IpAddr, Arc<str>)> {
+fn held_ip(flow: &FlowState, mesh: &dyn MeshClaims) -> Option<(IpAddr, Arc<str>, Arc<str>)> {
     let ip = flow.dst_ip?;
-    Some((ip, mesh.addr(ip)?))
+    Some((ip, mesh.addr(ip)?, mesh.outbound_for_addr(ip)?))
 }
 
 /// The accepted subnet route that holds the address the rules looked up; a peer's stays theirs.
-fn routed_ip(flow: &FlowState, mesh: &dyn MeshClaims) -> Option<(IpAddr, Arc<str>)> {
+fn routed_ip(flow: &FlowState, mesh: &dyn MeshClaims) -> Option<(IpAddr, Arc<str>, Arc<str>)> {
     let ip = flow.dst_ip?;
-    Some((ip, mesh.subnet(ip)?))
+    Some((ip, mesh.subnet(ip)?, mesh.outbound_for_subnet(ip)?))
 }
 
 /// The joined network takes the flow for `ip`, which `owner` holds: the flow keeps its name,
@@ -380,9 +404,13 @@ pub(crate) fn take_ip(
     touch: Touch,
     ip: IpAddr,
     owner: Arc<str>,
+    outbound: &str,
 ) -> io::Result<Decision> {
-    let mut decision = mesh_decision(flow, runtime, host_key, touch, owner)?;
-    decision.claim = Some(MeshClaim::Addr(ip));
+    let mut decision = mesh_decision(flow, runtime, host_key, touch, owner, outbound)?;
+    decision.claim = Some(MeshClaim::Addr {
+        ip,
+        outbound: Arc::from(outbound),
+    });
     Ok(decision)
 }
 
@@ -392,16 +420,17 @@ fn mesh_decision(
     host_key: Option<&str>,
     touch: Touch,
     owner: Arc<str>,
+    outbound: &str,
 ) -> io::Result<Decision> {
     let resolved = runtime
         .outbounds
-        .resolve(TAILSCALE, &flow.meta, host_key, touch);
+        .resolve(outbound, &flow.meta, host_key, touch);
     let rule = MatchedRule {
         type_name: Arc::from("Tailscale"),
         payload: owner,
         index: None,
     };
-    Decision::of(&runtime.outbounds, TAILSCALE, resolved, Some(rule))
+    Decision::of(&runtime.outbounds, outbound, resolved, Some(rule))
 }
 
 fn resolve_named(
@@ -462,8 +491,8 @@ async fn walk_rules<'a>(
                 state.ip = flow.dst_ip;
                 state.ip_resolved = true;
                 let mesh = runtime.mesh_for(flow);
-                if let Some((ip, owner)) = mesh.and_then(|mesh| routed_ip(flow, mesh)) {
-                    return take_ip(flow, runtime, host_key, touch, ip, owner);
+                if let Some((ip, owner, outbound)) = mesh.and_then(|mesh| routed_ip(flow, mesh)) {
+                    return take_ip(flow, runtime, host_key, touch, ip, owner, &outbound);
                 }
             }
             Step::NeedProcess => {
@@ -735,12 +764,69 @@ mod tests {
         let mesh = StuckUnsettledMesh;
         assert_eq!(
             route_mesh_name("db.corp.example", &mesh).await.unwrap(),
-            Some(Arc::from("db.corp.example")),
+            Some((Arc::from("db.corp.example"), Arc::from(TAILSCALE))),
             "T4: name still Unsettled after DNS_TIMEOUT must remain claimed for TAILSCALE"
         );
         assert_eq!(
             route_mesh_name("public.example", &mesh).await.unwrap(),
             None
+        );
+    }
+
+    struct NamedMesh;
+
+    #[async_trait::async_trait]
+    impl MeshClaims for NamedMesh {
+        fn name(&self, host: &str) -> NameClaim {
+            if host.ends_with(".work.ts") {
+                NameClaim::Yes
+            } else {
+                NameClaim::No
+            }
+        }
+        fn outbound_for_name(&self, host: &str) -> Option<Arc<str>> {
+            host.ends_with(".work.ts")
+                .then(|| Arc::from("TAILSCALE-WORK"))
+        }
+        fn addr(&self, ip: IpAddr) -> Option<Arc<str>> {
+            (ip == "100.64.10.2".parse::<IpAddr>().unwrap()).then(|| Arc::from("box"))
+        }
+        fn outbound_for_addr(&self, ip: IpAddr) -> Option<Arc<str>> {
+            self.addr(ip).map(|_| Arc::from("TAILSCALE-HOME"))
+        }
+        fn subnet(&self, _ip: IpAddr) -> Option<Arc<str>> {
+            None
+        }
+        fn has_subnets(&self) -> bool {
+            false
+        }
+        async fn settled(&self) {}
+        async fn answer(&self, _host: &str, _query: &[u8]) -> io::Result<Vec<u8>> {
+            Err(io::Error::from(io::ErrorKind::NotConnected))
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_account_mesh_routes_to_owning_outbound() {
+        let mesh = NamedMesh;
+        assert_eq!(
+            route_mesh_name("db.work.ts", &mesh).await.unwrap(),
+            Some((Arc::from("db.work.ts"), Arc::from("TAILSCALE-WORK")))
+        );
+        let flow = FlowState::new(concord_common::FlowMeta {
+            dscp: 0,
+            network: Network::Tcp,
+            inbound: concord_common::InboundInfo::new(concord_common::InboundKind::Socks5),
+            src: "10.0.0.1:1000".parse().unwrap(),
+            dst: concord_common::Address::new("100.64.10.2", 443),
+        });
+        assert_eq!(
+            held_ip(&flow, &mesh),
+            Some((
+                "100.64.10.2".parse().unwrap(),
+                Arc::from("box"),
+                Arc::from("TAILSCALE-HOME"),
+            ))
         );
     }
 }

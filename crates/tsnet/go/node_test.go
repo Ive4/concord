@@ -1575,3 +1575,74 @@ func TestTrafficReadsTheStatusAloneWithinItsTimeout(t *testing.T) {
 		t.Fatalf("traffic timeout took %v, expected prompt ctx cancel", elapsed)
 	}
 }
+
+func TestConcurrentMultipleNodes(t *testing.T) {
+	testReset()
+	h1 := startNode(t, nodeJSON(t, t.TempDir(), true))
+	h2 := startNode(t, nodeJSON(t, t.TempDir(), true))
+	if h1 == h2 {
+		t.Fatalf("expected distinct node handles, both were %d", h1)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if testFailedEvents() != 0 {
+		t.Fatalf("node start failed: %s", testLastFailure())
+	}
+	if testQuery(h1, 1, dnsQuery(t)) != 0 {
+		t.Fatal("node 1 refused a DNS query")
+	}
+	if testQuery(h2, 2, dnsQuery(t)) != 0 {
+		t.Fatal("node 2 refused a DNS query")
+	}
+	testLinkChanged(h1)
+	testLinkChanged(h2)
+
+	testStop(h1)
+	if testQuery(h1, 3, dnsQuery(t)) != -1 {
+		t.Fatal("stopped node 1 accepted a DNS query")
+	}
+	if testQuery(h2, 4, dnsQuery(t)) != 0 {
+		t.Fatal("stopping node 1 disrupted node 2 DNS queries")
+	}
+	testLinkChanged(h2)
+	stopAndWatch(t, h2)
+}
+
+func TestConcurrentPersistentNestedDirs(t *testing.T) {
+	testReset()
+	base := t.TempDir()
+	dir1 := filepath.Join(base, "tailscale")
+	dir2 := filepath.Join(dir1, "work")
+	if err := os.MkdirAll(dir1, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h1 := startNode(t, nodeJSON(t, dir1, false))
+	h2 := startNode(t, nodeJSON(t, dir2, false))
+	if h1 == h2 {
+		t.Fatalf("expected distinct node handles, both were %d", h1)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if testFailedEvents() != 0 {
+		t.Fatalf("persistent nested node start failed: %s", testLastFailure())
+	}
+	if testQuery(h1, 1, dnsQuery(t)) != 0 {
+		t.Fatal("persistent node 1 refused a DNS query")
+	}
+	if testQuery(h2, 2, dnsQuery(t)) != 0 {
+		t.Fatal("persistent node 2 refused a DNS query")
+	}
+	testLinkChanged(h1)
+	testLinkChanged(h2)
+
+	testStop(h1)
+	if testQuery(h1, 3, dnsQuery(t)) != -1 {
+		t.Fatal("stopped persistent node 1 accepted a DNS query")
+	}
+	if testQuery(h2, 4, dnsQuery(t)) != 0 {
+		t.Fatal("stopping persistent node 1 disrupted persistent node 2 DNS queries")
+	}
+	testLinkChanged(h2)
+	stopAndWatch(t, h2)
+}

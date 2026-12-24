@@ -239,7 +239,7 @@ pub(super) async fn associate(
     }
     let env = runtime.env_for(state);
     let cx = state
-        .dial_cx(&env, spec.decision, deadline)
+        .dial_cx(&env, spec.decision, &runtime.mesh_outbounds, deadline)
         .map_err(AssociateError::PreDial)?
         .with_source(state.meta.src)
         .with_trace(Some(&state.timing));
@@ -247,7 +247,9 @@ pub(super) async fn associate(
     let UdpTarget { addr, exit } = spec.target;
     let hint = &Address::Socket(addr);
     let hint = UdpTarget { addr: hint, exit };
-    let associating = spec.via.associate(leaf.as_ref(), &cx, hint);
+    let associating = spec
+        .via
+        .associate(leaf.as_ref(), &cx, hint, spec.decision.mesh_outbound());
     let (session, target) = timeout_at(deadline, associating)
         .await
         .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))

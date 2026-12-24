@@ -14,6 +14,7 @@ use crate::watch as streams;
 fn map_control_err(target: impl Into<String>, after: Option<u64>, err: io::Error) -> ApiError {
     match err.kind() {
         io::ErrorKind::TimedOut => ApiError::new(ErrorData::Timeout { after }, err.to_string()),
+        io::ErrorKind::InvalidInput => ApiError::invalid_field("id", err.to_string()),
         _ => ApiError::unavailable(target, err.to_string()),
     }
 }
@@ -21,37 +22,54 @@ fn map_control_err(target: impl Into<String>, after: Option<u64>, err: io::Error
 /// One network's controller, bound to its protocol identity and the target its errors name.
 pub(crate) struct MeshBinding {
     network: MeshNetwork,
+    id: Option<String>,
     pub(crate) control: Arc<dyn MeshControl>,
     target: &'static str,
 }
 
 impl MeshBinding {
     pub(crate) async fn status(&self) -> MeshStatus {
-        convert::mesh_status(self.network, self.control.status().await)
+        convert::mesh_status(
+            self.network,
+            self.control.status_for(self.id.as_deref()).await,
+        )
     }
 }
 
 impl Control {
-    fn mesh(&self, network: MeshNetwork) -> MeshBinding {
+    fn mesh(&self, network: MeshNetwork, id: Option<String>) -> MeshBinding {
         let (control, target) = match network {
             MeshNetwork::Tailscale => (self.mesh.clone(), "mesh.tailscale"),
         };
         MeshBinding {
             network,
+            id,
             control,
             target,
         }
     }
 
+    pub(super) async fn mesh_list(&self, params: MeshParams) -> Result<MeshListResult, ApiError> {
+        let mesh = self.mesh(params.network, None);
+        let accounts = mesh
+            .control
+            .list_statuses()
+            .await
+            .into_iter()
+            .map(|status| convert::mesh_status(mesh.network, status))
+            .collect();
+        Ok(MeshListResult { accounts })
+    }
+
     pub(super) async fn mesh_status(&self, params: MeshParams) -> Result<MeshStatus, ApiError> {
-        Ok(self.mesh(params.network).status().await)
+        Ok(self.mesh(params.network, params.id).status().await)
     }
 
     pub(super) async fn mesh_watch(
         &self,
         params: MeshWatchParams,
     ) -> Result<Subscription<MeshStatus, MeshStatus>, ApiError> {
-        Ok(streams::mesh(self.mesh(params.network)).await)
+        Ok(streams::mesh(self.mesh(params.network, params.id)).await)
     }
 
     pub(super) async fn mesh_set_exit_node(
@@ -64,31 +82,34 @@ impl Control {
                 "the host sets the exit node with the config it applies",
             ));
         }
-        let mesh = self.mesh(params.network);
+        let mesh = self.mesh(params.network, params.id);
         mesh.control
-            .set_exit_node(&params.exit_node)
+            .set_exit_node_for(mesh.id.as_deref(), &params.exit_node)
             .await
             .map_err(|err| map_control_err(mesh.target, None, err))?;
         Ok(Empty {})
     }
 
     pub(super) async fn mesh_logout(&self, params: MeshParams) -> Result<Empty, ApiError> {
-        let mesh = self.mesh(params.network);
+        let mesh = self.mesh(params.network, params.id);
         mesh.control
-            .logout()
+            .logout_for(mesh.id.as_deref())
             .await
             .map_err(|err| map_control_err(mesh.target, None, err))?;
         Ok(Empty {})
     }
 
     pub(super) async fn mesh_login(&self, params: MeshParams) -> Result<Empty, ApiError> {
-        let mesh = self.mesh(params.network);
-        mesh.control.login().await.map_err(|err| match err.kind() {
-            io::ErrorKind::Unsupported => {
-                ApiError::unsupported_capability(mesh.target, err.to_string())
-            }
-            _ => map_control_err(mesh.target, None, err),
-        })?;
+        let mesh = self.mesh(params.network, params.id);
+        mesh.control
+            .login_for(mesh.id.as_deref())
+            .await
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::Unsupported => {
+                    ApiError::unsupported_capability(mesh.target, err.to_string())
+                }
+                _ => map_control_err(mesh.target, None, err),
+            })?;
         Ok(Empty {})
     }
 
@@ -105,9 +126,9 @@ impl Control {
         }
         let patience = Duration::from_millis(u64::from(params.timeout_ms)).min(CONTROL_TIMEOUT);
         let deadline = tokio::time::Instant::now() + patience;
-        self.mesh(params.network)
-            .control
-            .ping(peer, deadline)
+        let mesh = self.mesh(params.network, params.id);
+        mesh.control
+            .ping_for(mesh.id.as_deref(), peer, deadline)
             .await
             .map(convert::mesh_ping)
             .map_err(|err| map_control_err(params.addr, Some(timeout_ms(patience)), err))
@@ -136,11 +157,13 @@ mod tests {
 
     const TAILSCALE: MeshParams = MeshParams {
         network: MeshNetwork::Tailscale,
+        id: None,
     };
 
     fn watching() -> MeshWatchParams {
         MeshWatchParams {
             network: MeshNetwork::Tailscale,
+            id: None,
             watch: WatchOptions::default(),
         }
     }
@@ -349,6 +372,7 @@ mod tests {
         let err = control_with(Arc::new(Keyed))
             .mesh_ping(MeshPingParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 addr: "100.64.0.3".into(),
                 timeout_ms: 2500,
             })
@@ -365,6 +389,7 @@ mod tests {
         let err = control_with(tailnet.clone())
             .mesh_set_exit_node(MeshExitNodeParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 exit_node: "b".into(),
             })
             .await
@@ -381,6 +406,7 @@ mod tests {
         let err = control_owning(Arc::new(Keyed), true)
             .mesh_set_exit_node(MeshExitNodeParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 exit_node: "auto:any".into(),
             })
             .await
@@ -431,6 +457,7 @@ mod tests {
         control
             .mesh_set_exit_node(MeshExitNodeParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 exit_node: "auto:any".into(),
             })
             .await
@@ -439,6 +466,7 @@ mod tests {
         let exit_timeout = control
             .mesh_set_exit_node(MeshExitNodeParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 exit_node: "timeout".into(),
             })
             .await
@@ -451,6 +479,7 @@ mod tests {
         let pong = control
             .mesh_ping(MeshPingParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 addr: "100.64.0.3".into(),
                 timeout_ms: 2500,
             })
@@ -463,6 +492,7 @@ mod tests {
         let ping_timeout = control
             .mesh_ping(MeshPingParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 addr: "100.64.0.99".into(),
                 timeout_ms: 2500,
             })
@@ -476,6 +506,7 @@ mod tests {
         let capped_timeout = control
             .mesh_ping(MeshPingParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 addr: "100.64.0.99".into(),
                 timeout_ms: 60_000,
             })
@@ -491,6 +522,7 @@ mod tests {
         let bad_ip = control
             .mesh_ping(MeshPingParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 addr: "not-an-ip".into(),
                 timeout_ms: 1000,
             })
@@ -503,6 +535,7 @@ mod tests {
         let zero_timeout = control
             .mesh_ping(MeshPingParams {
                 network: MeshNetwork::Tailscale,
+                id: None,
                 addr: "100.64.0.3".into(),
                 timeout_ms: 0,
             })
@@ -520,5 +553,119 @@ mod tests {
             *lock(&tailnet.asked),
             ["exit auto:any", "ping 100.64.0.3 truems"]
         );
+    }
+
+    struct MultiTailnet {
+        changes: watch::Sender<u64>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl MeshControl for MultiTailnet {
+        async fn status(&self) -> core::MeshStatus {
+            self.status_for(None).await
+        }
+
+        async fn status_for(&self, id: Option<&str>) -> core::MeshStatus {
+            let id = id.unwrap_or("work");
+            core::MeshStatus {
+                id: id.into(),
+                outbound: format!("TAILSCALE-{}", id.to_ascii_uppercase()),
+                state: core::MeshState::Running,
+                network: format!("{id}.ts"),
+                ..Default::default()
+            }
+        }
+
+        async fn list_statuses(&self) -> Vec<core::MeshStatus> {
+            vec![
+                self.status_for(Some("work")).await,
+                self.status_for(Some("home")).await,
+            ]
+        }
+
+        fn changes(&self) -> watch::Receiver<u64> {
+            self.changes.subscribe()
+        }
+
+        async fn set_exit_node(&self, exit_node: &str) -> io::Result<()> {
+            self.set_exit_node_for(None, exit_node).await
+        }
+
+        async fn logout(&self) -> io::Result<()> {
+            self.logout_for(None).await
+        }
+
+        async fn logout_for(&self, id: Option<&str>) -> io::Result<()> {
+            match id {
+                Some(id) => {
+                    lock(&self.asked).push(format!("logout:{id}"));
+                    Ok(())
+                }
+                None => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "multiple accounts configured",
+                )),
+            }
+        }
+
+        async fn ping(
+            &self,
+            peer: IpAddr,
+            deadline: tokio::time::Instant,
+        ) -> io::Result<core::MeshPing> {
+            self.ping_for(None, peer, deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_list_status_watch_and_logout_route_by_id() {
+        let multi = Arc::new(MultiTailnet {
+            changes: watch::Sender::new(0),
+            asked: Mutex::default(),
+        });
+        let control = control_with(multi.clone());
+        let list = control
+            .mesh_list(MeshParams {
+                network: MeshNetwork::Tailscale,
+                id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(list.accounts.len(), 2);
+        assert_eq!(list.accounts[0].id, "work");
+        assert_eq!(list.accounts[1].outbound, "TAILSCALE-HOME");
+
+        let home = control
+            .mesh_status(MeshParams {
+                network: MeshNetwork::Tailscale,
+                id: Some("home".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!((home.id.as_str(), home.name.as_str()), ("home", "home.ts"));
+
+        let sub = control
+            .mesh_watch(MeshWatchParams {
+                network: MeshNetwork::Tailscale,
+                id: Some("home".into()),
+                watch: WatchOptions::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(sub.snapshot.unwrap().id, "home");
+
+        let missing = control.mesh_logout(TAILSCALE).await.unwrap_err();
+        assert!(
+            matches!(&missing.data, ErrorData::InvalidParams { path } if path.as_deref() == Some("id"))
+        );
+        control
+            .mesh_logout(MeshParams {
+                network: MeshNetwork::Tailscale,
+                id: Some("home".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(*lock(&multi.asked), ["logout:home"]);
     }
 }

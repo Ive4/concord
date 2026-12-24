@@ -7,6 +7,9 @@ use std::{fmt, io};
 /// The built-in policy that sends traffic out through the tailnet.
 pub const TAILSCALE: &str = "TAILSCALE";
 
+/// The account id assigned to legacy `mesh.tailscale`.
+pub const DEFAULT_TAILSCALE_ID: &str = "default";
+
 /// A name as the network tells names apart: ASCII case and a trailing dot do not count.
 pub fn name_key(host: &str) -> Cow<'_, str> {
     let host = host.trim_end_matches('.');
@@ -114,6 +117,30 @@ mod claims {
 
         /// Returns once the network has said what it holds, however long that takes.
         async fn settled(&self);
+
+        fn outbound_for_name(&self, host: &str) -> Option<Arc<str>> {
+            (self.name(host) == NameClaim::Yes).then(|| Arc::from(super::TAILSCALE))
+        }
+
+        fn outbound_for_addr(&self, ip: IpAddr) -> Option<Arc<str>> {
+            self.addr(ip).map(|_| Arc::from(super::TAILSCALE))
+        }
+
+        fn outbound_for_subnet(&self, ip: IpAddr) -> Option<Arc<str>> {
+            self.subnet(ip).map(|_| Arc::from(super::TAILSCALE))
+        }
+
+        fn is_mesh_outbound(&self, name: &str) -> bool {
+            name == super::TAILSCALE
+        }
+
+        fn outbound_names(&self) -> Vec<Arc<str>> {
+            vec![Arc::from(super::TAILSCALE)]
+        }
+
+        async fn settled_for(&self, _host: &str) {
+            self.settled().await;
+        }
     }
 
     /// Asks as each of `completions` until `found` accepts an answer, else keeps the last. A
@@ -166,7 +193,7 @@ mod claims {
                     let timed_out = tokio::select! {
                         biased;
                         () = tokio::time::sleep_until(deadline) => true,
-                        () = mesh.settled() => tokio::time::Instant::now() >= deadline,
+                        () = mesh.settled_for(host) => tokio::time::Instant::now() >= deadline,
                     };
                     if timed_out {
                         return NameClaimOutcome::TimedOut;
@@ -177,13 +204,12 @@ mod claims {
     }
 
     /// The policy that carries `peer` when `mesh` holds it.
-    pub fn policy_for(mesh: Option<&dyn MeshClaims>, peer: &Address) -> Option<&'static str> {
+    pub fn policy_for(mesh: Option<&dyn MeshClaims>, peer: &Address) -> Option<Arc<str>> {
         let mesh = mesh?;
-        let held = match peer {
-            Address::Socket(addr) => mesh.addr(addr.ip()).is_some(),
-            Address::Domain(host, _) => mesh.name(host) == NameClaim::Yes,
-        };
-        held.then_some(super::TAILSCALE)
+        match peer {
+            Address::Socket(addr) => mesh.outbound_for_addr(addr.ip()),
+            Address::Domain(host, _) => mesh.outbound_for_name(host),
+        }
     }
 }
 
@@ -252,6 +278,8 @@ mod control {
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct MeshStatus {
+        pub id: String,
+        pub outbound: String,
         pub state: MeshState,
         pub login: MeshLogin,
         pub error: String,
@@ -297,6 +325,45 @@ mod control {
         }
 
         async fn ping(&self, peer: IpAddr, deadline: tokio::time::Instant) -> io::Result<MeshPing>;
+
+        async fn status_for(&self, id: Option<&str>) -> MeshStatus {
+            let _ = id;
+            self.status().await
+        }
+
+        async fn list_statuses(&self) -> Vec<MeshStatus> {
+            let status = self.status().await;
+            if status.id.is_empty() && status.state == MeshState::Stopped {
+                Vec::new()
+            } else {
+                vec![status]
+            }
+        }
+
+        async fn set_exit_node_for(&self, id: Option<&str>, exit_node: &str) -> io::Result<()> {
+            let _ = id;
+            self.set_exit_node(exit_node).await
+        }
+
+        async fn logout_for(&self, id: Option<&str>) -> io::Result<()> {
+            let _ = id;
+            self.logout().await
+        }
+
+        async fn login_for(&self, id: Option<&str>) -> io::Result<()> {
+            let _ = id;
+            self.login().await
+        }
+
+        async fn ping_for(
+            &self,
+            id: Option<&str>,
+            peer: IpAddr,
+            deadline: tokio::time::Instant,
+        ) -> io::Result<MeshPing> {
+            let _ = id;
+            self.ping(peer, deadline).await
+        }
     }
 }
 

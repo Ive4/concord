@@ -190,25 +190,34 @@ pub(crate) fn canonical_dir_key(path: &Path) -> PathBuf {
             other => norm.push(other.as_os_str()),
         }
     }
-    if let Ok(canon) = std::fs::canonicalize(&norm) {
-        return canon;
-    }
-    let mut tail = Vec::new();
-    let mut cur = norm.as_path();
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
-        if let Ok(mut canon) = std::fs::canonicalize(cur) {
-            for part in tail.into_iter().rev() {
-                canon.push(part);
+    let resolved = if let Ok(canon) = std::fs::canonicalize(&norm) {
+        canon
+    } else {
+        let mut tail = Vec::new();
+        let mut cur = norm.as_path();
+        let mut found = None;
+        while let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+            if let Ok(mut canon) = std::fs::canonicalize(cur) {
+                for part in tail.into_iter().rev() {
+                    canon.push(part);
+                }
+                found = Some(canon);
+                break;
             }
-            return canon;
         }
+        found.unwrap_or(norm)
+    };
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_lowercase())
     }
-    norm
+    #[cfg(not(windows))]
+    resolved
 }
 
 /// What makes two configurations the same node: every key, with the state directory as resolved

@@ -7,7 +7,6 @@ use crate::Map;
 use crate::error::{ConfigError, Result};
 use crate::lenient::Ignored;
 use crate::net::IpCidr;
-use crate::report::{Cause, Kind};
 use crate::rule::{self, Cond, RuleDef};
 
 mod fields;
@@ -50,6 +49,8 @@ pub enum UpstreamScheme {
     Rcode(Rcode),
     /// An `easytier` node's overlay names, answered by that node.
     EasyTier,
+    /// A `tailscale` outbound's DNS, answered by that account's node.
+    Tailscale,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,28 +219,27 @@ pub fn parse_upstream(server: &str) -> Result<Upstream> {
             )
         }
         "ts" | "tailscale" => {
-            return Err(ConfigError::new(format!(
-                "unsupported DNS scheme {scheme}://, it names a node this core sets aside"
-            )));
+            if hostport.is_empty()
+                || hostport
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(ConfigError::new(
+                    "missing or invalid Tailscale outbound name",
+                ));
+            }
+            make(
+                UpstreamScheme::Tailscale,
+                hostport.to_string(),
+                0,
+                String::new(),
+            )
         }
         other => {
             return Err(ConfigError::new(format!("unsupport scheme: {other}")));
         }
     };
     Ok(upstream)
-}
-
-/// An easytier or tailscale server is asked through a node of that type, which this core has no
-/// DNS client for, so the server is skipped; a list left with none answers REFUSED rather than
-/// letting the names go to another resolver.
-fn overlay(server: &str) -> Option<&'static str> {
-    let scheme = server.split_once("://").map_or("", |(scheme, _)| scheme);
-    match scheme.to_ascii_lowercase().as_str() {
-        "ts" | "tailscale" => Some(
-            "DNS through a tailscale node is not supported by this core; the node still carries connections",
-        ),
-        _ => None,
-    }
 }
 
 /// Gateway, first assignable address and exclusive end of a fake-IP pool.
@@ -283,53 +283,27 @@ fn fake_ip_range(text: &str, key: &str, v4: bool) -> Result<Option<IpCidr>> {
     Ok(Some(cidr))
 }
 
-fn only_set_aside(servers: &[String]) -> bool {
-    !servers.is_empty() && servers.iter().all(|server| overlay(server).is_some())
-}
-
 fn fallback(
     servers: &[String],
-    nameserver: &[String],
+    _nameserver: &[String],
     notes: &mut Vec<Ignored>,
 ) -> Result<Vec<Upstream>> {
-    let fallback = parse_upstreams(servers, "dns.fallback", notes)?;
-    if fallback.is_empty() || !only_set_aside(nameserver) {
-        return Ok(fallback);
-    }
-    notes.push(Ignored {
-        kind: Kind::Warn(Cause::DnsFallbackDropped),
-        key: "dns.fallback".to_string(),
-        why: "dns.nameserver has no server this core asks, so its names are refused and not sent to the fallback".to_string(),
-    });
-    Ok(Vec::new())
+    parse_upstreams(servers, "dns.fallback", notes)
 }
 
 pub fn parse_upstreams(
     servers: &[String],
     what: &str,
-    notes: &mut Vec<Ignored>,
+    _notes: &mut Vec<Ignored>,
 ) -> Result<Vec<Upstream>> {
     let mut out: Vec<Upstream> = Vec::with_capacity(servers.len());
-    let mut skipped = false;
     for (index, server) in servers.iter().enumerate() {
-        if let Some(why) = overlay(server) {
-            skipped = true;
-            notes.push(Ignored {
-                kind: Kind::Warn(Cause::DnsUpstreamSkipped),
-                key: format!("{what}[{index}]"),
-                why: format!("{server}: {why}"),
-            });
-            continue;
-        }
         let upstream = parse_upstream(server)
             .map_err(|err| ConfigError::new(format!("DNS NameServer[{index}] format error: {err}")))
             .map_err(|err| err.prefixed(&format!("{what}: ")))?;
         if !out.iter().any(|existing| existing.same_target(&upstream)) {
             out.push(upstream);
         }
-    }
-    if skipped && out.is_empty() {
-        out.push(parse_upstream("rcode://refused")?);
     }
     Ok(out)
 }
@@ -798,10 +772,21 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_servers_name_their_outbound() {
+        for text in ["tailscale://TAILSCALE-WORK", "ts://TAILSCALE-WORK"] {
+            let up = parse_upstream(text).unwrap();
+            assert_eq!(
+                (up.scheme, up.host.as_str()),
+                (UpstreamScheme::Tailscale, "TAILSCALE-WORK")
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_forms_are_errors() {
         for bad in [
-            "ts://node",
-            "tailscale://node",
+            "ts://",
+            "tailscale://",
             "easytier://",
             "ftp://x",
             "rcode://nope",

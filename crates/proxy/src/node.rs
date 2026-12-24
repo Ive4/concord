@@ -96,8 +96,12 @@ impl Egress {
 
     /// What carries the node's traffic to `peer`: its `dialer-proxy`, or the network the device
     /// joined when `peer` is one of its own.
-    fn via_to(&self, cx: &DialCx<'_>, peer: &Address) -> Option<&str> {
-        self.via().or_else(|| cx.env.mesh_policy(peer))
+    fn via_to(&self, cx: &DialCx<'_>, peer: &Address) -> Option<std::borrow::Cow<'_, str>> {
+        self.via().map(std::borrow::Cow::Borrowed).or_else(|| {
+            cx.env
+                .mesh_policy(peer)
+                .map(|p| std::borrow::Cow::Owned(p.to_string()))
+        })
     }
 
     pub(crate) fn is_carried(&self, cx: &DialCx<'_>, peer: SocketAddr) -> bool {
@@ -117,8 +121,8 @@ impl Egress {
             return Ok(None);
         };
         let inner = cx.enter(&self.name)?;
-        inner.admits(via)?;
-        let session = cx.env.nodes.associate_via(via, &inner, &peer).await?;
+        inner.admits(&via)?;
+        let session = cx.env.nodes.associate_via(&via, &inner, &peer).await?;
         Ok(Some(session))
     }
 
@@ -139,8 +143,8 @@ impl Egress {
     pub(crate) async fn dial(&self, cx: &DialCx<'_>, server: &Address) -> io::Result<BoxStream> {
         if let Some(via) = self.via_to(cx, server) {
             let inner = cx.enter(&self.name)?;
-            inner.admits(via)?;
-            return cx.env.nodes.dial_via(via, &inner, server).await;
+            inner.admits(&via)?;
+            return cx.env.nodes.dial_via(&via, &inner, server).await;
         }
         let proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
         let stream = dial_stream(&proxy_cx, server, self.version, &self.sock_opts(cx.env)).await?;

@@ -9,11 +9,12 @@ use crate::error::{ConfigError, Result};
 use crate::mesh::MeshConfig;
 use crate::yaml::ParsedDocument;
 
-/// Where a mapping stands: an item of `/rules`, the value of a key, or an item of another list.
+/// Where a mapping stands: an item of `/rules`, the value of a key, a `/mesh/tailnets` entry, or an item of another list.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Site {
     Rule,
     Key,
+    Tailnet,
     Item,
 }
 
@@ -42,13 +43,13 @@ fn strings(value: Option<&Value>, what: &str) -> Result<Vec<String>> {
 /// The outbound reference `map` makes where it stands, or none when it names neither an outbound
 /// nor what stands in for one.
 pub(super) fn target_of(map: &Map, site: Site) -> Result<Option<Target>> {
-    if !map.contains_key("outbound") && !map.contains_key("otherwise") {
+    if site == Site::Tailnet || (!map.contains_key("outbound") && !map.contains_key("otherwise")) {
         return Ok(None);
     }
     let allowed: &[&str] = match site {
         Site::Rule => &["rule", "outbound", "otherwise", "params"],
         Site::Key => &["outbound", "otherwise"],
-        Site::Item => {
+        Site::Item | Site::Tailnet => {
             return Err(ConfigError::new(
                 "an outbound reference stands only as the value of a key or as an item of /rules",
             ));
@@ -154,6 +155,7 @@ impl Marks {
             Value::Array(items) => {
                 let site = match at.as_slice() {
                     [only] if only == "rules" => Site::Rule,
+                    [a, b] if a == "mesh" && b == "tailnets" => Site::Tailnet,
                     _ => Site::Item,
                 };
                 for (index, item) in items.iter().enumerate() {
@@ -190,11 +192,11 @@ pub(super) fn match_target(document: &ParsedDocument) -> Option<String> {
 /// What a reference may name: the outbounds the document defines, and those the loader knows
 /// without a definition.
 fn defined(root: &Map) -> HashSet<String> {
-    let tailnet = match root.get("mesh") {
-        Some(Value::Object(mesh)) => MeshConfig::joins(mesh).unwrap_or(false),
-        _ => false,
+    let mesh_outbounds = match root.get("mesh") {
+        Some(Value::Object(mesh)) => MeshConfig::outbound_names(mesh).unwrap_or_default(),
+        _ => Vec::new(),
     };
-    let mut names = crate::profile::undefined_outbounds(tailnet);
+    let mut names = crate::profile::undefined_outbounds_with_mesh(&mesh_outbounds);
     for key in ["proxies", "proxy-groups"] {
         if let Some(Value::Array(items)) = root.get(key) {
             names.extend(

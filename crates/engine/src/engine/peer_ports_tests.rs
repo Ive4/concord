@@ -63,7 +63,13 @@ impl Rig {
     async fn committed(&self) -> Option<InboundPorts> {
         let ticket = self.engine.life_ticket().unwrap();
         let state = self.engine.admitted(ticket).await.unwrap();
-        state.as_ref().map(|applied| applied.peer_ports.clone())
+        state.as_ref().map(|applied| {
+            applied
+                .peer_ports
+                .get(concord_common::mesh::DEFAULT_TAILSCALE_ID)
+                .cloned()
+                .unwrap_or_default()
+        })
     }
 }
 

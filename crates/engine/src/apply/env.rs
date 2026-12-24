@@ -1,13 +1,14 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use concord_common::mesh::{MeshClaims, StateFile, TAILSCALE};
+use concord_common::mesh::{DEFAULT_TAILSCALE_ID, MeshClaims, StateFile, TAILSCALE};
 use concord_common::{DialEnv, NodeDialer, Outbound, SockOpts};
 use concord_config::general::General;
-use concord_config::mesh::TailscaleMesh;
+use concord_config::mesh::{TailscaleAccount, TailscaleMesh};
 use concord_config::{ConfigError, Profile};
 use concord_dns::Resolver;
 use concord_group::EnvFactory;
-use concord_mesh::{SUFFIXES_FILE, StagedToken, TailscaleSpec};
+use concord_mesh::{AccountStageInput, SUFFIXES_FILE, StagedToken, TailscaleSpec};
 use concord_platform::HomeDir;
 use concord_tls::TrustStore;
 
@@ -15,49 +16,86 @@ use super::{ApplyError, Globals, Shared, sock_opts};
 use crate::mesh_state::HomeFile;
 
 pub(super) struct StagedMesh {
-    token: StagedToken,
-    pub(super) outbound: Arc<dyn Outbound>,
+    tokens: Vec<StagedToken>,
+    pub(super) outbounds: Vec<Arc<dyn Outbound>>,
 }
 
 pub(super) type StagedClaims = (Option<StagedMesh>, Option<Arc<dyn MeshClaims>>);
 
-/// Validates and stages `mesh.tailscale` claims for the profile being built without disturbing
-/// the active runtime's claims. Tests using `Engine::with_mesh` may stand in when `mesh.tailscale`
-/// is absent and a `TAILSCALE` policy is present.
+fn account_key(account: &TailscaleAccount, field: &str) -> String {
+    if account.id == DEFAULT_TAILSCALE_ID {
+        format!("mesh.tailscale.{field}")
+    } else {
+        format!("mesh.tailnets.{}.{field}", account.id)
+    }
+}
+
+fn default_state_dir(account: &TailscaleAccount) -> String {
+    if account.id == DEFAULT_TAILSCALE_ID {
+        "tailscale".to_string()
+    } else {
+        format!("tailscale/{}", account.id)
+    }
+}
+
+/// Validates and stages all enabled tailnet accounts without disturbing active claims.
+/// Tests using `Engine::with_mesh` may stand in when no accounts are configured and a
+/// `TAILSCALE` policy is present.
 pub(super) async fn stage_mesh(
     shared: &Shared,
     home: &Arc<HomeDir>,
     profile: &Profile,
     trust: &TrustStore,
 ) -> Result<StagedClaims, ApplyError> {
-    if let Some(ts) = profile.mesh.tailscale.as_ref() {
-        let dir = if ts.state_dir.is_empty() {
-            "tailscale"
-        } else {
-            ts.state_dir.as_str()
-        };
-        let state_dir = home.confine_profile_subdir(dir).map_err(|err| {
-            ApplyError::Config(ConfigError::new(format!("mesh.tailscale.state-dir: {err}")))
-        })?;
+    let accounts = profile.mesh.accounts();
+    if !accounts.is_empty() {
         let custom_root_cas: Vec<Vec<u8>> =
             trust.custom().iter().map(|c| c.as_ref().to_vec()).collect();
-        let remembered = (!ts.ephemeral).then(|| {
-            let path = state_dir.join(SUFFIXES_FILE);
-            Arc::new(HomeFile::new(home.clone(), path)) as Arc<dyn StateFile>
-        });
+        let mut dirs: Vec<PathBuf> = Vec::with_capacity(accounts.len());
+        let mut files: Vec<Option<Arc<dyn StateFile>>> = Vec::with_capacity(accounts.len());
+        for account in &accounts {
+            let dir = if account.mesh.state_dir.is_empty() {
+                default_state_dir(account)
+            } else {
+                account.mesh.state_dir.clone()
+            };
+            let state_dir = home.confine_profile_subdir(&dir).map_err(|err| {
+                ApplyError::Config(ConfigError::new(format!(
+                    "{}: {err}",
+                    account_key(account, "state-dir")
+                )))
+            })?;
+            let remembered = (!account.mesh.ephemeral).then(|| {
+                let path = state_dir.join(SUFFIXES_FILE);
+                Arc::new(HomeFile::new(home.clone(), path)) as Arc<dyn StateFile>
+            });
+            dirs.push(state_dir);
+            files.push(remembered);
+        }
+        let inputs: Vec<AccountStageInput<'_>> = accounts
+            .iter()
+            .zip(dirs.iter())
+            .zip(files.iter())
+            .map(|((account, dir), file)| AccountStageInput {
+                id: account.id.clone(),
+                outbound: account.outbound.clone(),
+                config: &account.mesh,
+                state_dir: dir,
+                custom_root_cas: &custom_root_cas,
+                remembered: file.clone(),
+            })
+            .collect();
         let staged = shared
             .mesh
-            .stage(ts, &state_dir, &custom_root_cas, remembered)
+            .stage_accounts(&inputs)
             .await
-            .map_err(|err| {
-                ApplyError::Config(ConfigError::new(format!("mesh.tailscale: {err}")))
-            })?;
+            .map_err(|err| ApplyError::Config(ConfigError::new(format!("mesh: {err}"))))?;
         return Ok((
             Some(StagedMesh {
-                token: staged.token,
-                outbound: staged.outbound,
+                tokens: staged.tokens,
+                outbounds: staged.outbounds,
             }),
-            Some(staged.claims),
+            staged.claims,
         ));
     }
     let named = |name: &String| name == TAILSCALE;
@@ -77,33 +115,43 @@ pub(super) fn mesh_sock_opts(general: &General, ts: &TailscaleMesh) -> SockOpts 
     opts
 }
 
-pub(super) fn tailscale_spec(
+pub(super) fn tailscale_specs(
     shared: &Shared,
     home: &Arc<HomeDir>,
     profile: &Profile,
     staged: Option<StagedMesh>,
     dns: &Arc<Resolver>,
     nodes: Arc<dyn NodeDialer>,
-) -> Result<Option<TailscaleSpec>, ApplyError> {
-    let (Some(ts), Some(staged)) = (profile.mesh.tailscale.as_ref(), staged) else {
-        return Ok(None);
+) -> Result<Vec<TailscaleSpec>, ApplyError> {
+    let Some(staged) = staged else {
+        return Ok(Vec::new());
     };
-    home.create_dir_all(staged.token.state_dir())
-        .map_err(|err| {
-            ApplyError::Config(ConfigError::new(format!("mesh.tailscale.state-dir: {err}")))
+    let accounts = profile.mesh.accounts();
+    let mut specs = Vec::with_capacity(staged.tokens.len());
+    for token in staged.tokens {
+        let Some(account) = accounts.iter().find(|account| account.id == token.id()) else {
+            continue;
+        };
+        home.create_dir_all(token.state_dir()).map_err(|err| {
+            ApplyError::Config(ConfigError::new(format!(
+                "{}: {err}",
+                account_key(account, "state-dir")
+            )))
         })?;
-    let opts = mesh_sock_opts(&profile.general, ts);
-    let env = DialEnv {
-        sockets: shared.sockets.clone(),
-        resolver: dns.outside_mesh(),
-        nodes,
-        events: shared.events.clone(),
-        sock_opts: opts.clone(),
-        tcp_concurrent: profile.general.tcp_concurrent,
-        ipv6: profile.general.ipv6,
-        mesh: None,
-    };
-    Ok(Some(staged.token.into_spec(env, opts)))
+        let opts = mesh_sock_opts(&profile.general, &account.mesh);
+        let env = DialEnv {
+            sockets: shared.sockets.clone(),
+            resolver: dns.outside_mesh(),
+            nodes: nodes.clone(),
+            events: shared.events.clone(),
+            sock_opts: opts.clone(),
+            tcp_concurrent: profile.general.tcp_concurrent,
+            ipv6: profile.general.ipv6,
+            mesh: None,
+        };
+        specs.push(token.into_spec(env, opts));
+    }
+    Ok(specs)
 }
 
 pub(super) fn dial_env(

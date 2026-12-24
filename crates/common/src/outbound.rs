@@ -495,7 +495,7 @@ impl DialEnv {
 
     /// The policy that carries `peer` when the joined network holds it: no socket of the
     /// device's own reaches it. `None` for every other peer, and when no network is joined.
-    pub fn mesh_policy(&self, peer: &Address) -> Option<&'static str> {
+    pub fn mesh_policy(&self, peer: &Address) -> Option<Arc<str>> {
         crate::mesh::policy_for(self.mesh.as_deref(), peer)
     }
 }
@@ -508,6 +508,7 @@ pub struct DialCx<'a> {
     parent: Option<&'a DialCx<'a>>,
     node: Option<&'a Arc<str>>,
     barred: Option<&'a str>,
+    barred_many: &'a [Arc<str>],
     trace: Option<&'a ConnTiming>,
     found: Option<&'a Found>,
     mesh_name: Option<&'a str>,
@@ -531,6 +532,7 @@ impl<'a> DialCx<'a> {
             parent: None,
             node: None,
             barred: None,
+            barred_many: &[],
             trace: None,
             found: None,
             mesh_name: None,
@@ -546,8 +548,17 @@ impl<'a> DialCx<'a> {
         self
     }
 
+    pub fn barring_many(mut self, nodes: &'a [Arc<str>]) -> Self {
+        self.barred_many = nodes;
+        self
+    }
+
     pub fn barred(&self) -> Option<&'a str> {
         self.barred
+    }
+
+    pub fn barred_many(&self) -> &'a [Arc<str>] {
+        self.barred_many
     }
 
     pub fn with_trace(mut self, trace: Option<&'a ConnTiming>) -> Self {
@@ -607,10 +618,15 @@ impl<'a> DialCx<'a> {
 
     /// Whether the dial may go through `node`.
     pub fn admits(&self, node: &str) -> io::Result<()> {
-        match self.barred {
-            Some(barred) if barred == node => Err(CoreError::BarredNode(node.to_string()).into()),
-            _ => Ok(()),
+        if self.barred == Some(node)
+            || self
+                .barred_many
+                .iter()
+                .any(|barred| barred.as_ref() == node)
+        {
+            return Err(CoreError::BarredNode(node.to_string()).into());
         }
+        Ok(())
     }
 
     /// A `dialer-proxy` loop through a group only shows at run time, when the
@@ -633,6 +649,7 @@ impl<'a> DialCx<'a> {
             parent: Some(self),
             node: Some(node),
             barred: self.barred,
+            barred_many: self.barred_many,
             trace: self.trace,
             found: None,
             mesh_name: self.mesh_name,

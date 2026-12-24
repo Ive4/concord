@@ -151,9 +151,14 @@ fn apply_value(
                 list.extend(items.iter().cloned());
                 list.len() - items.len()
             };
+            let item_site = if segments == ["mesh", "tailnets"] {
+                Site::Tailnet
+            } else {
+                Site::Item
+            };
             for (offset, item) in items.iter().enumerate() {
                 at.push((start + offset).to_string());
-                marks.written(&mut at, item, Site::Item)?;
+                marks.written(&mut at, item, item_site)?;
                 at.pop();
             }
         }
@@ -189,6 +194,7 @@ fn site(root: &Value, at: &[String]) -> Site {
     };
     match get(root, parent) {
         Some(Value::Array(_)) if parent == ["rules"] => Site::Rule,
+        Some(Value::Array(_)) if parent == ["mesh", "tailnets"] => Site::Tailnet,
         Some(Value::Array(_)) => Site::Item,
         _ => Site::Key,
     }

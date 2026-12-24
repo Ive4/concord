@@ -180,7 +180,9 @@ impl UpstreamDialer for Dialing {
         };
         let env = held.runtime.outbounds.env();
         let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Other, None);
-        let cx = self.mesh_use.admit(cx, node)?;
+        let cx = self
+            .mesh_use
+            .admit(cx, &held.runtime.mesh_outbounds, node)?;
         leaf.outbound()
             .exchange_dns(&cx, query)
             .await

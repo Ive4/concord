@@ -1,5 +1,5 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::net::IpAddr;
 #[cfg(test)]
 use std::path::Path;
 use std::pin::Pin;
@@ -8,22 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use async_trait::async_trait;
-#[cfg(test)]
-use concord_common::mesh::{MeshClaims, MeshState, NameClaim};
-use concord_common::mesh::{MeshControl, MeshPing, MeshStatus, TAILSCALE};
+use concord_common::Tasks;
+use concord_common::mesh::{DEFAULT_TAILSCALE_ID, InboundPorts};
 use concord_common::sync::lock;
-use concord_common::{IpVersion, Outbound, OutboundInfo, OutboundKind, Tasks};
-use concord_config::mesh::TailscaleMesh;
 use concord_platform::Platform;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::launch::{Attempt, AttemptExit, Launch, blocking_until};
-use crate::outbound::TailscaleOutbound;
+use crate::launch::{Attempt, AttemptExit, Launch};
+use crate::multi::{ActiveAccount, ActiveAccounts};
 use crate::remembered::DirTable;
-#[cfg(test)]
-use crate::remembered::StateFile;
 #[cfg(any(test, feature = "test-support"))]
 use crate::remembered::{SharedWriteResultHook, WriteResultHook};
 pub(crate) use crate::service_start::wait_on;
@@ -31,8 +25,6 @@ pub use crate::service_start::{
     Committed, ReconcileGoal, ReconcileOutcome, Staged, StagedToken, TailscaleSpec,
 };
 use crate::service_start::{StartTask, run_start, tsnet_starter};
-#[cfg(test)]
-use crate::service_start::{load_library_with, node_config};
 use crate::slot::{
     ApplyResult, ClosingTarget, CommitTarget, DirReceipts, ExitReason, GenerationEnv, Inbound,
     SameSlotDecision, SlotDeferred, SlotEvent, StartLease, StartRequest, TailnetSlot,
@@ -41,16 +33,13 @@ use crate::slot::{
 #[cfg(any(test, feature = "test-support"))]
 use crate::slot_view::WaitDrainingHook;
 use crate::slot_view::bump_watch;
-#[cfg(test)]
-use crate::slot_view::{canonical_dir_key, wait_stopped};
-#[cfg(test)]
-use crate::tailnet::Snapshot;
-use crate::tailnet::Tailnet;
 use crate::tunnel::Start;
 
 #[cfg(any(test, feature = "test-support"))]
 #[path = "service_active.rs"]
 mod active;
+#[path = "service_control.rs"]
+mod control;
 #[path = "service_stage.rs"]
 mod stage;
 
@@ -67,7 +56,7 @@ pub(crate) type NodeStarter =
 
 struct CurrentState {
     epoch: u64,
-    spec: Option<TailscaleSpec>,
+    specs: Vec<TailscaleSpec>,
     dirs: DirTable,
 }
 
@@ -85,7 +74,7 @@ struct Inner {
     /// admitted stays current with the epoch it was staged at.
     commit_right: Arc<AsyncMutex<()>>,
     next_id: AtomicU64,
-    active: ArcSwap<TailnetSlot>,
+    active: ArcSwap<ActiveAccounts>,
     changes: watch::Sender<u64>,
     exit_node_mu: Arc<tokio::sync::Mutex<()>>,
     receipts: DirReceipts,
@@ -100,9 +89,10 @@ struct Inner {
 impl Inner {
     fn commit_exit_node(&self, slot: &TailnetSlot, generation: u64, exit_node: &str) {
         let mut current = lock(&self.current);
-        if let Some(spec) = current.spec.as_mut()
-            && spec.slot().same_slot(slot)
-            && slot.is_live_gen(generation)
+        if let Some(spec) = current
+            .specs
+            .iter_mut()
+            .find(|spec| spec.slot().same_slot(slot) && slot.is_live_gen(generation))
         {
             spec.update_exit_node(exit_node);
             drop(current);
@@ -113,6 +103,14 @@ impl Inner {
 
 type CurrentGuard<'a> = std::sync::MutexGuard<'a, CurrentState>;
 
+struct CommitPlan {
+    to_revoke: Vec<Attempt>,
+    removed: Vec<TailscaleSpec>,
+    replaced: HashMap<String, TailnetSlot>,
+    kept_ids: HashSet<String>,
+    close_ids: HashMap<String, u64>,
+}
+
 /// Production controller for the device's joined Tailscale mesh.
 pub struct Mesh {
     platform: Arc<dyn Platform>,
@@ -121,20 +119,11 @@ pub struct Mesh {
     inner: Arc<Inner>,
 }
 
-enum CommitPrep {
-    Applied,
-    KeepSlot(Option<Attempt>),
-    RetireSlot {
-        slot: TailnetSlot,
-        attempt: Option<Attempt>,
-    },
-}
-
 /// A goal `Mesh::prepare` admitted, with the commit right until it is applied or dropped.
 pub struct MeshPlan {
     mesh: Arc<Mesh>,
     goal: ReconcileGoal,
-    inbound: Option<Inbound>,
+    inbounds: Option<BTreeMap<String, Inbound>>,
     _right: OwnedMutexGuard<()>,
 }
 
@@ -143,25 +132,56 @@ pub struct MeshPlan {
 pub struct Stale;
 
 impl MeshPlan {
-    /// The port table the goal's node admits once applied. Without one the node keeps the
+    /// The port table the default goal's node admits once applied. Without one the node keeps the
     /// table its slot has, which for a new slot is none.
     #[must_use]
     pub fn with_inbound(mut self, inbound: Inbound) -> Self {
-        self.inbound = Some(inbound);
+        self.inbounds
+            .get_or_insert_with(BTreeMap::new)
+            .insert(DEFAULT_TAILSCALE_ID.to_string(), inbound);
+        self
+    }
+
+    /// Authoritative per-account inbound port tables; accounts absent from `ports` have theirs cleared.
+    #[must_use]
+    pub fn with_inbounds(
+        mut self,
+        ports: BTreeMap<String, InboundPorts>,
+        handler: Arc<dyn concord_common::FlowHandler>,
+    ) -> Self {
+        let map = ports
+            .into_iter()
+            .map(|(id, ports)| {
+                (
+                    id,
+                    Inbound {
+                        ports,
+                        handler: handler.clone(),
+                    },
+                )
+            })
+            .collect();
+        self.inbounds = Some(map);
         self
     }
 
     pub fn apply(self) -> Committed {
-        let inbound = self.inbound;
+        let inbounds = self.inbounds;
         match self.goal {
             ReconcileGoal::Clear => self.mesh.clear(),
             ReconcileGoal::ConfigureStopped(spec) => {
                 self.mesh
-                    .commit_candidate(spec, CommitTarget::Stopped, inbound)
+                    .commit_all(vec![spec], CommitTarget::Stopped, inbounds)
             }
             ReconcileGoal::EnsureRunning(spec) => {
                 self.mesh
-                    .commit_candidate(spec, CommitTarget::Running, inbound)
+                    .commit_all(vec![spec], CommitTarget::Running, inbounds)
+            }
+            ReconcileGoal::ConfigureStoppedAll(specs) => {
+                self.mesh.commit_all(specs, CommitTarget::Stopped, inbounds)
+            }
+            ReconcileGoal::EnsureRunningAll(specs) => {
+                self.mesh.commit_all(specs, CommitTarget::Running, inbounds)
             }
             ReconcileGoal::StartCurrent => self.mesh.start_current(),
         }
@@ -181,12 +201,6 @@ impl Mesh {
         let id = NEXT_MESH_ID.fetch_add(1, Ordering::Relaxed);
         let receipts = DirReceipts::default();
         let changes = watch::Sender::new(0);
-        let active = TailnetSlot::stopped(
-            Tailnet::ephemeral(),
-            receipts.clone(),
-            tasks.clone(),
-            changes.clone(),
-        );
         Arc::new(Mesh {
             platform,
             tasks,
@@ -195,12 +209,12 @@ impl Mesh {
                 id,
                 current: Mutex::new(CurrentState {
                     epoch: 0,
-                    spec: None,
+                    specs: Vec::new(),
                     dirs: DirTable::default(),
                 }),
                 commit_right: Arc::new(AsyncMutex::new(())),
                 next_id: AtomicU64::new(1),
-                active: ArcSwap::from_pointee(active),
+                active: ArcSwap::from_pointee(ActiveAccounts::default()),
                 changes,
                 exit_node_mu: Arc::new(tokio::sync::Mutex::new(())),
                 receipts,
@@ -230,17 +244,39 @@ impl Mesh {
     /// plan is applied or dropped.
     pub async fn prepare(self: &Arc<Self>, goal: ReconcileGoal) -> Result<MeshPlan, Stale> {
         let right = Arc::clone(&self.inner.commit_right).lock_owned().await;
-        if let ReconcileGoal::ConfigureStopped(spec) | ReconcileGoal::EnsureRunning(spec) = &goal
-            && self.is_stale(&self.lock_current(), spec)
-        {
+        let stale = {
+            let current = self.lock_current();
+            match &goal {
+                ReconcileGoal::ConfigureStopped(spec) | ReconcileGoal::EnsureRunning(spec) => {
+                    self.is_stale(&current, spec)
+                }
+                ReconcileGoal::ConfigureStoppedAll(specs)
+                | ReconcileGoal::EnsureRunningAll(specs) => {
+                    specs.iter().any(|spec| self.is_stale(&current, spec))
+                }
+                ReconcileGoal::Clear | ReconcileGoal::StartCurrent => false,
+            }
+        };
+        if stale {
             drop(right);
-            spec.disarm_stage();
+            match &goal {
+                ReconcileGoal::ConfigureStopped(spec) | ReconcileGoal::EnsureRunning(spec) => {
+                    spec.disarm_stage();
+                }
+                ReconcileGoal::ConfigureStoppedAll(specs)
+                | ReconcileGoal::EnsureRunningAll(specs) => {
+                    for spec in specs {
+                        spec.disarm_stage();
+                    }
+                }
+                ReconcileGoal::Clear | ReconcileGoal::StartCurrent => {}
+            }
             return Err(Stale);
         }
         Ok(MeshPlan {
             mesh: Arc::clone(self),
             goal,
-            inbound: None,
+            inbounds: None,
             _right: right,
         })
     }
@@ -251,29 +287,26 @@ impl Mesh {
             || spec.slot().is_retired()
     }
 
-    /// Sole commit point advancing `current.epoch`, updating `current.spec`, and publishing
-    /// `inner.active` under the `current` lock; then, off it, runs `deferreds` in order and
-    /// drops the replaced spec.
-    fn commit_active(
+    fn commit_active_all(
         &self,
         mut current: CurrentGuard<'_>,
-        spec: Option<TailscaleSpec>,
+        specs: Vec<TailscaleSpec>,
         deferreds: impl IntoIterator<Item = SlotDeferred>,
     ) {
-        let slot = spec.as_ref().map_or_else(
-            || {
-                TailnetSlot::stopped(
-                    Tailnet::ephemeral(),
-                    self.inner.receipts.clone(),
-                    self.tasks.clone(),
-                    self.inner.changes.clone(),
-                )
-            },
-            |spec| spec.slot().clone(),
-        );
+        let active = ActiveAccounts {
+            accounts: specs
+                .iter()
+                .map(|spec| ActiveAccount {
+                    id: spec.id().to_string(),
+                    outbound: spec.outbound_name_arc(),
+                    auto_claim_ip: spec.auto_claim_ip(),
+                    slot: spec.slot().clone(),
+                })
+                .collect(),
+        };
         current.epoch = current.epoch.wrapping_add(1);
-        let replaced = std::mem::replace(&mut current.spec, spec);
-        self.inner.active.store(Arc::new(slot));
+        let replaced = std::mem::replace(&mut current.specs, specs);
+        self.inner.active.store(Arc::new(active));
         bump_watch(&self.inner.changes);
         drop(current);
         for deferred in deferreds {
@@ -292,102 +325,119 @@ impl Mesh {
     }
 
     fn clear(&self) -> Committed {
-        // Step (i): declare teardown under `current` lock.
-        let to_revoke = {
+        let to_revoke: Vec<Attempt> = {
             let current = self.lock_current();
-            current.spec.as_ref().and_then(|prev| {
-                prev.slot().declare_teardown(TeardownEvent::Admin {
-                    target: ClosingTarget::Retired,
-                    reason: None,
+            current
+                .specs
+                .iter()
+                .filter_map(|prev| {
+                    prev.slot().declare_teardown(TeardownEvent::Admin {
+                        target: ClosingTarget::Retired,
+                        reason: None,
+                    })
                 })
-            })
+                .collect()
         };
-        if let Some(attempt) = to_revoke {
+        for attempt in to_revoke {
             attempt.revoke();
         }
         let mut current = self.lock_current();
-        let deferred = current.spec.clone().map(|prev| {
-            // Retire first so the slot cannot plan new suffix writes, then transition
-            // persistent `dirs[dir]` to `Draining` or `Vacant` with a fresh `ver` (§13.7 ③.5).
+        let prevs = current.specs.clone();
+        let mut deferreds = Vec::with_capacity(prevs.len());
+        for prev in prevs {
             let deferred = prev.slot().retire_deferred().1;
             let store = prev.slot().suffix_store();
             current.dirs.clear_persistent(prev.canonical_dir(), &store);
-            deferred
-        });
-        self.commit_active(current, None, deferred);
+            deferreds.push(deferred);
+        }
+        self.commit_active_all(current, Vec::new(), deferreds);
         Committed::Applied
     }
 
-    /// Either reuse the current slot or declare teardown for its active attempt.
-    fn prepare_candidate_commit(
-        &self,
-        spec: &TailscaleSpec,
-        target: CommitTarget,
-        inbound: Option<&Inbound>,
-    ) -> CommitPrep {
+    fn prepare_commit_all(&self, specs: &[TailscaleSpec], target: CommitTarget) -> CommitPlan {
         let current = self.lock_current();
-        let Some(prev) = current.spec.as_ref() else {
-            return CommitPrep::KeepSlot(None);
-        };
-        if !prev.same_slot(spec) {
-            let slot = prev.slot().clone();
-            let attempt = slot.declare_teardown(TeardownEvent::Admin {
-                target: ClosingTarget::Retired,
-                reason: None,
-            });
-            return CommitPrep::RetireSlot { slot, attempt };
-        }
-        match spec.slot().prepare_same_slot_commit(
-            target,
-            [prev.identity(), spec.identity()],
-            spec.lease_flag(),
-            &spec.env,
-            &spec.sock_opts,
-        ) {
-            SameSlotDecision::Terminal => {
-                unreachable!("only a commit retires a slot, and the plan holds the commit right")
-            }
-            SameSlotDecision::Kept => {
-                if let Some(inbound) = inbound {
-                    spec.slot().set_inbound(Some(inbound.clone()));
+        let next_by_id: HashMap<&str, &TailscaleSpec> =
+            specs.iter().map(|spec| (spec.id(), spec)).collect();
+        let prev_by_id: HashMap<String, TailscaleSpec> = current
+            .specs
+            .iter()
+            .map(|spec| (spec.id().to_string(), spec.clone()))
+            .collect();
+        let mut to_revoke = Vec::new();
+        let mut removed = Vec::new();
+        let mut replaced = HashMap::new();
+        for prev in &current.specs {
+            let should_retire = match next_by_id.get(prev.id()) {
+                None => true,
+                Some(next) => !prev.same_slot(next),
+            };
+            if should_retire {
+                if let Some(attempt) = prev.slot().declare_teardown(TeardownEvent::Admin {
+                    target: ClosingTarget::Retired,
+                    reason: None,
+                }) {
+                    to_revoke.push(attempt);
                 }
-                self.commit_active(current, Some(spec.clone()), []);
-                CommitPrep::Applied
+                if next_by_id.contains_key(prev.id()) {
+                    replaced.insert(prev.id().to_string(), prev.slot().clone());
+                } else {
+                    removed.push(prev.clone());
+                }
             }
-            SameSlotDecision::AssistTeardown(attempt) => CommitPrep::KeepSlot(Some(attempt)),
-            SameSlotDecision::Ready => CommitPrep::KeepSlot(None),
+        }
+        let mut kept_ids = HashSet::new();
+        let mut close_ids = HashMap::new();
+        for spec in specs {
+            let Some(prev) = prev_by_id.get(spec.id()).filter(|p| p.same_slot(spec)) else {
+                continue;
+            };
+            match spec.slot().prepare_same_slot_commit(
+                target,
+                [prev.identity(), spec.identity()],
+                spec.lease_flag(),
+                &spec.env,
+                &spec.sock_opts,
+            ) {
+                SameSlotDecision::Terminal => {
+                    unreachable!(
+                        "only a commit retires a slot, and the plan holds the commit right"
+                    )
+                }
+                SameSlotDecision::Kept => {
+                    kept_ids.insert(spec.id().to_string());
+                }
+                SameSlotDecision::AssistTeardown(attempt) => {
+                    close_ids.insert(spec.id().to_string(), attempt.id);
+                    to_revoke.push(attempt);
+                }
+                SameSlotDecision::Ready => {}
+            }
+        }
+        CommitPlan {
+            to_revoke,
+            removed,
+            replaced,
+            kept_ids,
+            close_ids,
         }
     }
 
-    fn commit_candidate(
+    fn apply_spec_commit(
         self: &Arc<Self>,
-        spec: TailscaleSpec,
+        spec: &TailscaleSpec,
         target: CommitTarget,
-        inbound: Option<Inbound>,
-    ) -> Committed {
-        let prepared = self.prepare_candidate_commit(&spec, target, inbound.as_ref());
-        match &prepared {
-            CommitPrep::Applied => return Committed::Applied,
-            CommitPrep::RetireSlot { attempt, .. } | CommitPrep::KeepSlot(attempt) => {
-                if let Some(attempt) = attempt {
-                    attempt.revoke();
-                }
-            }
-        }
-
-        let current = self.lock_current();
-        if let Some(inbound) = inbound {
-            spec.slot().set_inbound(Some(inbound));
-        }
-        let mut deferreds = Vec::new();
-        if let CommitPrep::RetireSlot { slot, .. } = &prepared {
-            let (frozen, deferred) = slot.retire_deferred();
-            deferreds.push(deferred);
+        plan: &CommitPlan,
+        run_deferreds: &mut Vec<SlotDeferred>,
+        tasks_to_spawn: &mut Vec<(Tasks, StartTask)>,
+    ) -> Option<&'static str> {
+        if let Some(old_slot) = plan.replaced.get(spec.id()) {
+            let (frozen, deferred) = old_slot.retire_deferred();
+            run_deferreds.push(deferred);
             let (_, deferred) = spec.slot().apply_deferred(SlotEvent::Adopt(frozen), None);
-            deferreds.push(deferred);
+            run_deferreds.push(deferred);
         } else {
-            if let CommitPrep::KeepSlot(Some(attempt)) = &prepared {
-                deferreds.push(spec.slot().finish_close_deferred(attempt.id));
+            if let Some(attempt_id) = plan.close_ids.get(spec.id()) {
+                run_deferreds.push(spec.slot().finish_close_deferred(*attempt_id));
             }
             if spec.slot().is_sealed_terminal() {
                 let (result, deferred) = spec.slot().apply_deferred(
@@ -396,13 +446,12 @@ impl Mesh {
                     },
                     Some("reopen refused"),
                 );
-                deferreds.push(deferred);
+                run_deferreds.push(deferred);
                 if !matches!(result, ApplyResult::Applied) {
-                    return self.commit_with_fault(current, spec, deferreds, "reopen refused");
+                    return Some("reopen refused");
                 }
             }
         }
-
         match target {
             CommitTarget::Stopped => {
                 let (res, stop_deferred) = spec.slot().apply_deferred(
@@ -411,68 +460,143 @@ impl Mesh {
                     },
                     Some("stop refused"),
                 );
-                deferreds.push(stop_deferred);
-                if !matches!(res, ApplyResult::Applied) {
-                    return self.commit_with_fault(current, spec, deferreds, "stop refused");
-                }
-                self.commit_active(current, Some(spec), deferreds);
-                Committed::Applied
+                run_deferreds.push(stop_deferred);
+                (!matches!(res, ApplyResult::Applied)).then_some("stop refused")
             }
             CommitTarget::Running => {
                 let lease = spec.token.guard.clone();
-                let lease = StartLease::Candidate(lease.active_flag());
-                self.spawn_start_locked(current, spec, lease, deferreds)
+                let (task, start_deferred) = self
+                    .prepare_start_locked(spec.clone(), StartLease::Candidate(lease.active_flag()));
+                run_deferreds.push(start_deferred);
+                match task {
+                    Some(task) => {
+                        tasks_to_spawn.push((task.node_tasks.clone(), task));
+                        None
+                    }
+                    None => Some(START_REFUSED),
+                }
             }
         }
     }
 
-    /// Rule M2: once the old slot's authority is revoked, a transition the candidate's slot
-    /// refuses still makes the candidate current, in the phase the refusal left its slot.
-    fn commit_with_fault(
-        &self,
-        current: CurrentGuard<'_>,
-        spec: TailscaleSpec,
-        deferreds: Vec<SlotDeferred>,
-        reason: &'static str,
+    fn commit_all(
+        self: &Arc<Self>,
+        specs: Vec<TailscaleSpec>,
+        target: CommitTarget,
+        inbounds: Option<BTreeMap<String, Inbound>>,
     ) -> Committed {
-        self.commit_active(current, Some(spec), deferreds);
-        Committed::AppliedWithFault(reason)
+        let mut plan = self.prepare_commit_all(&specs, target);
+        for attempt in plan.to_revoke.drain(..) {
+            attempt.revoke();
+        }
+        let mut current = self.lock_current();
+        let mut run_deferreds = Vec::new();
+        let mut tasks_to_spawn = Vec::new();
+        let mut fault = None;
+        for prev in plan.removed.drain(..) {
+            let deferred = prev.slot().retire_deferred().1;
+            let store = prev.slot().suffix_store();
+            current.dirs.clear_persistent(prev.canonical_dir(), &store);
+            run_deferreds.push(deferred);
+        }
+        for spec in &specs {
+            if let Some(map) = &inbounds {
+                spec.slot().set_inbound(map.get(spec.id()).cloned());
+            }
+            if plan.kept_ids.contains(spec.id()) {
+                continue;
+            }
+            if let Some(reason) =
+                self.apply_spec_commit(spec, target, &plan, &mut run_deferreds, &mut tasks_to_spawn)
+            {
+                fault.get_or_insert(reason);
+            }
+        }
+        self.commit_active_all(current, specs, run_deferreds);
+        for (node_tasks, task) in tasks_to_spawn {
+            node_tasks.spawn(run_start(task));
+        }
+        match fault {
+            Some(reason) => Committed::AppliedWithFault(reason),
+            None => Committed::Applied,
+        }
     }
 
     fn start_current(self: &Arc<Self>) -> Committed {
         loop {
-            let (slot, attempt) = {
+            let assisting: Vec<(TailnetSlot, Attempt)> = {
                 let current = self.lock_current();
-                let Some(spec_ref) = current.spec.as_ref() else {
+                if current.specs.is_empty() {
                     return Committed::Applied;
-                };
-                match spec_ref
-                    .slot()
-                    .prepare_start_current(&spec_ref.env, &spec_ref.sock_opts)
-                {
-                    SameSlotDecision::Kept => return Committed::Applied,
-                    SameSlotDecision::Terminal => {
-                        return Committed::AppliedWithFault(START_REFUSED);
-                    }
-                    SameSlotDecision::AssistTeardown(attempt) => (spec_ref.slot().clone(), attempt),
-                    SameSlotDecision::Ready => {
-                        let spec = spec_ref.clone();
-                        return self.spawn_start_locked(current, spec, StartLease::Current, []);
+                }
+                let mut assisting = Vec::new();
+                for spec in &current.specs {
+                    if let SameSlotDecision::AssistTeardown(attempt) = spec
+                        .slot()
+                        .prepare_start_current(&spec.env, &spec.sock_opts)
+                    {
+                        assisting.push((spec.slot().clone(), attempt));
                     }
                 }
+                if assisting.is_empty() {
+                    let mut tasks_to_spawn = Vec::new();
+                    let mut deferreds = Vec::new();
+                    let mut fault = None;
+                    for spec in &current.specs {
+                        match spec
+                            .slot()
+                            .prepare_start_current(&spec.env, &spec.sock_opts)
+                        {
+                            SameSlotDecision::Kept => {}
+                            SameSlotDecision::Terminal => {
+                                fault.get_or_insert(START_REFUSED);
+                            }
+                            SameSlotDecision::AssistTeardown(_) => {
+                                unreachable!("checked above under the same lock")
+                            }
+                            SameSlotDecision::Ready => {
+                                let (task, deferred) =
+                                    self.prepare_start_locked(spec.clone(), StartLease::Current);
+                                deferreds.push(deferred);
+                                match task {
+                                    Some(task) => {
+                                        tasks_to_spawn.push((task.node_tasks.clone(), task))
+                                    }
+                                    None => {
+                                        fault.get_or_insert(START_REFUSED);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !tasks_to_spawn.is_empty() {
+                        let specs = current.specs.clone();
+                        self.commit_active_all(current, specs, deferreds);
+                        for (node_tasks, task) in tasks_to_spawn {
+                            node_tasks.spawn(run_start(task));
+                        }
+                    } else {
+                        drop(current);
+                        deferreds.into_iter().for_each(SlotDeferred::run);
+                    }
+                    return match fault {
+                        Some(reason) => Committed::AppliedWithFault(reason),
+                        None => Committed::Applied,
+                    };
+                }
+                assisting
             };
-            self.finish_current_teardown(slot, attempt);
+            for (slot, attempt) in assisting {
+                self.finish_current_teardown(slot, attempt);
+            }
         }
     }
 
-    /// `deferreds` are the commit's earlier ones, run after the start's own.
-    fn spawn_start_locked(
+    fn prepare_start_locked(
         self: &Arc<Self>,
-        current: CurrentGuard<'_>,
         spec: TailscaleSpec,
         lease: StartLease<'_>,
-        deferreds: impl IntoIterator<Item = SlotDeferred>,
-    ) -> Committed {
+    ) -> (Option<StartTask>, SlotDeferred) {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let refused = match lease {
             StartLease::Candidate(_) => Some(START_REFUSED),
@@ -481,7 +605,7 @@ impl Mesh {
         let gen_env = GenerationEnv::new(spec.env.clone(), spec.sock_opts.clone());
         let (mut attempt, node_tasks) = Attempt::new(
             id,
-            Arc::from(TAILSCALE),
+            spec.outbound_name_arc(),
             spec.via_proxy(),
             gen_env.env.clone(),
             &self.tasks,
@@ -492,57 +616,45 @@ impl Mesh {
             lease,
         });
         let (start_res, start_deferred) = spec.slot().apply_deferred(start, refused);
-        let deferreds = std::iter::once(start_deferred).chain(deferreds);
         let ApplyResult::Started { generation } = start_res else {
-            drop(attempt);
-            let Some(why) = refused else {
-                drop(current);
-                deferreds.for_each(SlotDeferred::run);
-                return Committed::AppliedWithFault(START_REFUSED);
-            };
-            self.commit_active(current, Some(spec), deferreds);
-            return Committed::AppliedWithFault(why);
+            return (None, start_deferred);
         };
         attempt.generation = generation;
-        self.commit_active(current, Some(spec.clone()), deferreds);
-
-        // Construct `AttemptExit` off-lock BEFORE `node_tasks.spawn(run_start(..))` so even if
-        // parent `Tasks` drops `run_start` before its first poll, the sole finalizer runs the
-        // 3-step teardown and dispatches the single `CloseTicket`.
         let exit = AttemptExit::for_start(spec.slot().clone(), attempt.clone(), node_tasks.clone());
-        let platform = self.platform.clone();
-        let starter = self.starter.clone();
-        let receipts = self.inner.receipts.clone();
         let canonical_dir = spec.canonical_dir().to_path_buf();
-        node_tasks.spawn(run_start(StartTask {
+        let task = StartTask {
             attempt,
             spec,
             gen_env,
             exit,
             canonical_dir,
-            platform,
-            node_tasks: node_tasks.clone(),
-            starter,
-            receipts,
-        }));
-        Committed::Applied
+            platform: self.platform.clone(),
+            node_tasks,
+            starter: self.starter.clone(),
+            receipts: self.inner.receipts.clone(),
+        };
+        (Some(task), start_deferred)
     }
 
-    /// Synchronous stop half: executes the 3-step teardown on the active slot (declare -> off-lock
-    /// revoke -> publish Stopped / Sealed and `running = false`) without waiting for `cts_stop`.
+    /// Synchronous stop half: executes the 3-step teardown on all active slots without waiting
+    /// for `cts_stop`.
     pub fn halt(&self) {
-        let active = {
+        let active: Vec<(TailnetSlot, Attempt)> = {
             let current = self.lock_current();
-            current.spec.as_ref().and_then(|spec| {
-                let slot = spec.slot().clone();
-                slot.declare_teardown(TeardownEvent::Admin {
-                    target: ClosingTarget::Stopped,
-                    reason: Some(ExitReason::Halted),
+            current
+                .specs
+                .iter()
+                .filter_map(|spec| {
+                    let slot = spec.slot().clone();
+                    slot.declare_teardown(TeardownEvent::Admin {
+                        target: ClosingTarget::Stopped,
+                        reason: Some(ExitReason::Halted),
+                    })
+                    .map(|attempt| (slot, attempt))
                 })
-                .map(|attempt| (slot, attempt))
-            })
+                .collect()
         };
-        if let Some((slot, attempt)) = active {
+        for (slot, attempt) in active {
             self.finish_current_teardown(slot, attempt);
         }
     }
@@ -555,11 +667,9 @@ impl Mesh {
 
     #[cfg(any(test, feature = "test-support"))]
     pub async fn wait_for_settled_waiters(&self, target: usize) {
-        self.inner
-            .active
-            .load_full()
-            .wait_for_settled_waiters(target)
-            .await;
+        if let Some(acc) = self.inner.active.load_full().accounts.first() {
+            acc.slot.wait_for_settled_waiters(target).await;
+        }
     }
 
     #[cfg(test)]
@@ -568,29 +678,17 @@ impl Mesh {
         self.drained().await;
     }
 
-    fn outbound_for(&self, slot: TailnetSlot, config: &TailscaleMesh) -> Arc<dyn Outbound> {
-        Arc::new(TailscaleOutbound {
-            slot,
-            dialer_proxy: (!config.dialer_proxy.is_empty())
-                .then(|| Arc::from(config.dialer_proxy.as_str())),
-            platform: self.platform.clone(),
-            info: OutboundInfo {
-                name: Arc::from(TAILSCALE),
-                kind: OutboundKind::Tailscale,
-                addr: Arc::from("tailscale"),
-                udp: true,
-                provider: None,
-                ip_version: IpVersion::Dual,
-            },
-        })
-    }
-
     pub fn watch(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
     }
 
     pub fn error(&self) -> Option<String> {
-        self.inner.active.load().failed_reason()
+        self.inner
+            .active
+            .load()
+            .accounts
+            .iter()
+            .find_map(|acc| acc.slot.failed_reason())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -605,107 +703,76 @@ impl Mesh {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn active_starting_receipt(&self) -> Option<tokio_util::task::TaskTracker> {
-        self.inner.active.load().starting_receipt()
-    }
-}
-
-#[async_trait]
-impl MeshControl for Mesh {
-    async fn status(&self) -> MeshStatus {
-        let slot = self.inner.active.load();
-        let (status, sample) = slot.status();
-        if let Some(generation) = sample {
-            slot.request_traffic_sample(generation);
-        }
-        status
-    }
-
-    fn changes(&self) -> watch::Receiver<u64> {
-        self.watch()
-    }
-
-    async fn set_exit_node(&self, exit_node: &str) -> io::Result<()> {
-        let trimmed = exit_node.trim().to_string();
-        let serial = self.inner.exit_node_mu.clone().lock_owned().await;
-        let slot = self.inner.active.load_full();
-        let (generation, launch) = slot.controllable()?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let inner = self.inner.clone();
-        let tasks = self.tasks.clone();
-        self.tasks.spawn_detached(async move {
-            let _serial = serial;
-            let res = launch
-                .control(&tasks, crate::control::set_exit_node(&trimmed))
-                .await
-                .map(|_| inner.commit_exit_node(&slot, generation, &trimmed));
-            let _ = tx.send(res);
-        });
-        rx.await
-            .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::BrokenPipe)))
-    }
-
-    /// The commit right stays with a task of its own until the node has answered or is gone,
-    /// however long the caller waits: a plan admitted before that would open ports for the
-    /// login that is going away.
-    async fn logout(&self) -> io::Result<()> {
-        let right = Arc::clone(&self.inner.commit_right).lock_owned().await;
-        let slot = self.inner.active.load_full();
-        let (_, launch) = slot.controllable()?;
-        slot.set_inbound(None);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let tasks = self.tasks.clone();
-        self.tasks.spawn_detached(async move {
-            let _right = right;
-            let res = launch.logout(&tasks).await;
-            if res.is_ok() {
-                launch.leave_run();
-            }
-            let _ = tx.send(res);
-        });
-        match tokio::time::timeout(concord_common::mesh::CONTROL_TIMEOUT, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
-            Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
-        }
-    }
-
-    async fn login(&self) -> io::Result<()> {
-        let launch = self.inner.active.load().awaiting_login()?;
-        launch
-            .control(&self.tasks, crate::control::LOGIN.into())
-            .await?;
-        Ok(())
-    }
-
-    async fn ping(&self, peer: IpAddr, deadline: tokio::time::Instant) -> io::Result<MeshPing> {
-        let slot = (**self.inner.active.load()).clone();
-        let (_, launch) =
-            blocking_until(&self.tasks, deadline, move || slot.controllable()).await?;
-        let reply = launch
-            .control_until(&self.tasks, deadline, move |left| {
-                crate::control::ping(peer, left)
-            })
-            .await?;
-        crate::control::ping_reply(&reply)
+        self.inner
+            .active
+            .load()
+            .accounts
+            .first()
+            .and_then(|acc| acc.slot.starting_receipt())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::future::poll_fn;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-    use concord_common::{Address, DialCx, Initiator, PacketBuf, SockOpts};
+    use concord_common::mesh::{
+        MeshClaims, MeshControl, MeshState, MeshStatus, NameClaim, TAILSCALE,
+    };
+    use concord_common::{Address, DialCx, Initiator, Outbound, PacketBuf, SockOpts};
+    use concord_config::mesh::TailscaleMesh;
     use concord_tsnet::{Event, Host};
     use serde_json::{Value, json};
     use tokio::sync::Notify;
 
     use super::*;
     use crate::launch::ManagedNode;
+    use crate::remembered::StateFile;
+    use crate::service_start::{load_library_with, node_config};
     use crate::slot::{AddrVerdict, Authority, FrozenClaims, PublishedView};
-    use crate::slot_view::{ClaimsState, ExitReason, NameVerdict};
+    use crate::slot_view::{ClaimsState, ExitReason, NameVerdict, canonical_dir_key, wait_stopped};
+    use crate::tailnet::{Snapshot, Tailnet};
+
+    impl ActiveAccounts {
+        fn single(slot: TailnetSlot) -> Self {
+            Self {
+                accounts: vec![ActiveAccount {
+                    id: DEFAULT_TAILSCALE_ID.to_string(),
+                    outbound: Arc::from(TAILSCALE),
+                    auto_claim_ip: true,
+                    slot,
+                }],
+            }
+        }
+    }
+
+    impl Mesh {
+        pub(super) fn active_slot(&self) -> TailnetSlot {
+            self.inner
+                .active
+                .load()
+                .accounts
+                .first()
+                .map(|acc| acc.slot.clone())
+                .unwrap_or_else(|| {
+                    let slot = TailnetSlot::for_mesh(
+                        Tailnet::ephemeral(),
+                        PathBuf::new(),
+                        self.inner.receipts.clone(),
+                        self.tasks.clone(),
+                        self.inner.changes.clone(),
+                    );
+                    let guard = slot.stage_lease();
+                    let _ = slot.apply(SlotEvent::ConfigureStopped {
+                        lease: guard.active_flag(),
+                    });
+                    slot
+                })
+        }
+    }
     use crate::testing::{login_ready, test_env, test_platform};
 
     mod inbound;
@@ -1013,7 +1080,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !mesh.inner.active.load().is_phase_running() {
+            while !mesh.active_slot().is_phase_running() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1190,7 +1257,7 @@ mod tests {
             mesh.reconcile(ReconcileGoal::EnsureRunning(spec)).await,
             ReconcileOutcome::Applied
         );
-        let slot = mesh.inner.active.load_full();
+        let slot = mesh.active_slot();
         let mut events = slot.watch();
         tokio::time::timeout(Duration::from_secs(2), async {
             while !slot.is_phase_running() {
@@ -1208,7 +1275,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         // A restart would commit a new generation, or a new slot, before reconcile returns.
-        let kept = mesh.inner.active.load_full();
+        let kept = mesh.active_slot();
         assert!(kept.same_slot(&slot));
         assert_eq!(kept.view().generation, generation);
         assert!(kept.is_phase_running());
@@ -1297,7 +1364,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !mesh.inner.active.load().is_phase_running() {
+            while !mesh.active_slot().is_phase_running() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1402,7 +1469,7 @@ mod tests {
                 ReconcileOutcome::Applied
             );
             created.notified().await;
-            assert!(mesh.inner.active.load().is_phase_starting());
+            assert!(mesh.active_slot().is_phase_starting());
 
             if replace {
                 let mut cfg2 = base_config(false);
@@ -1609,7 +1676,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !mesh.inner.active.load().is_phase_running() {
+            while !mesh.active_slot().is_phase_running() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1617,9 +1684,7 @@ mod tests {
         .unwrap();
 
         let tunnel = mesh
-            .inner
-            .active
-            .load()
+            .active_slot()
             .tunnel_for_gen(1, Duration::from_secs(2))
             .await
             .expect("initial tunnel did not become ready");
@@ -1657,8 +1722,7 @@ mod tests {
 
         let _ = drop_tx.send(());
         tokio::time::timeout(Duration::from_secs(2), async {
-            while spawned.load(Ordering::SeqCst) < 2 || !mesh.inner.active.load().is_phase_running()
-            {
+            while spawned.load(Ordering::SeqCst) < 2 || !mesh.active_slot().is_phase_running() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1783,7 +1847,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !mesh.inner.active.load().is_phase_running() {
+            while !mesh.active_slot().is_phase_running() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1818,8 +1882,7 @@ mod tests {
 
         let _ = tx.send(());
         tokio::time::timeout(Duration::from_secs(2), async {
-            while spawned.load(Ordering::SeqCst) < 2 || !mesh.inner.active.load().is_phase_running()
-            {
+            while spawned.load(Ordering::SeqCst) < 2 || !mesh.active_slot().is_phase_running() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1902,8 +1965,8 @@ mod tests {
         );
         assert!(
             lock(&mesh.inner.current)
-                .spec
-                .as_ref()
+                .specs
+                .first()
                 .is_some_and(|current| current.same_slot(&spec_b)),
             "the candidate is current"
         );
@@ -1961,7 +2024,7 @@ mod tests {
         };
         assert_eq!(cleared, ReconcileOutcome::Applied);
         assert!(
-            lock(&mesh.inner.current).spec.is_none(),
+            lock(&mesh.inner.current).specs.is_empty(),
             "the Clear came after the plan"
         );
         mesh.stop().await;
@@ -2004,7 +2067,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !mesh.inner.active.load().is_phase_running() {
+            while !mesh.active_slot().is_phase_running() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -2057,8 +2120,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while spawned.load(Ordering::SeqCst) < 2 || !mesh.inner.active.load().is_phase_running()
-            {
+            while spawned.load(Ordering::SeqCst) < 2 || !mesh.active_slot().is_phase_running() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -2086,7 +2148,7 @@ mod tests {
             "rejected candidates must never advance epoch"
         );
         assert!(
-            mesh.inner.active.load().same_slot(&slot_b),
+            mesh.active_slot().same_slot(&slot_b),
             "stale candidate must not replace active slot B"
         );
         assert!(
@@ -2108,7 +2170,7 @@ mod tests {
                 .await,
             ReconcileOutcome::StaleCandidate
         );
-        assert!(mesh.inner.active.load().same_slot(&slot_b));
+        assert!(mesh.active_slot().same_slot(&slot_b));
         assert_eq!(spawned.load(Ordering::SeqCst), 2);
 
         mesh.stop().await;
@@ -2249,7 +2311,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         assert!(
-            mesh1.inner.active.load().same_slot(&slot_x),
+            mesh1.active_slot().same_slot(&slot_x),
             "ConfigureStopped must install candidate slot X"
         );
         assert!(
@@ -2724,12 +2786,12 @@ mod tests {
         .unwrap();
 
         let current_slot = lock(&mesh.inner.current)
-            .spec
-            .as_ref()
+            .specs
+            .first()
             .expect("C installed")
             .slot()
             .clone();
-        let active_slot = (**mesh.inner.active.load()).clone();
+        let active_slot = mesh.active_slot();
         assert!(current_slot.same_slot(&slot_c));
         assert!(active_slot.same_slot(&slot_c));
         let _ = slot_c.apply(SlotEvent::Netmap {
@@ -4184,7 +4246,7 @@ mod tests {
             .unwrap()
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&bridges).is_empty() || !mesh.inner.active.load().is_phase_running() {
+            while lock(&bridges).is_empty() || !mesh.active_slot().is_phase_running() {
                 tokio::task::yield_now().await;
             }
         })
@@ -4381,7 +4443,7 @@ mod tests {
             .unwrap()
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&bridges).len() < 2 || !mesh.inner.active.load().is_phase_running() {
+            while lock(&bridges).len() < 2 || !mesh.active_slot().is_phase_running() {
                 tokio::task::yield_now().await;
             }
         })
@@ -4501,13 +4563,13 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mesh.inner.active.load().controllable().is_err() {
+            while mesh.active_slot().controllable().is_err() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        let slot1 = mesh.inner.active.load_full();
+        let slot1 = mesh.active_slot();
         let gen1 = slot1.view().generation;
         assert_eq!(starts.load(Ordering::SeqCst), 1);
 
@@ -4531,8 +4593,8 @@ mod tests {
             mesh.reconcile(ReconcileGoal::EnsureRunning(spec2)).await,
             ReconcileOutcome::Applied
         );
-        assert!(mesh.inner.active.load().same_slot(&slot1));
-        assert_eq!(mesh.inner.active.load().view().generation, gen1);
+        assert!(mesh.active_slot().same_slot(&slot1));
+        assert_eq!(mesh.active_slot().view().generation, gen1);
         assert_eq!(starts.load(Ordering::SeqCst), 1);
 
         // Dropping an in-flight set_exit_node RPC future after Go accepted it still updates NodeIdentity on reply.
@@ -4571,7 +4633,7 @@ mod tests {
                 .await,
             ReconcileOutcome::Applied
         );
-        assert_eq!(mesh.inner.active.load().view().generation, gen1);
+        assert_eq!(mesh.active_slot().view().generation, gen1);
 
         // Same-slot stop + restart (generation bump) during an in-flight set_exit_node must not clobber gen 2.
         hold_second.store(true, Ordering::SeqCst);
@@ -4588,15 +4650,15 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mesh.inner.active.load().controllable().is_err()
-                || mesh.inner.active.load().view().generation <= gen1
+            while mesh.active_slot().controllable().is_err()
+                || mesh.active_slot().view().generation <= gen1
             {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        let gen2 = mesh.inner.active.load().view().generation;
+        let gen2 = mesh.active_slot().view().generation;
         assert!(gen2 > gen1);
         old_gen_bridge.control_reply(old_gen_id, Ok("{}"));
         let _ = gen_call.await.unwrap();
@@ -4636,15 +4698,13 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while starts.load(Ordering::SeqCst) < 3
-                || mesh.inner.active.load().controllable().is_err()
-            {
+            while starts.load(Ordering::SeqCst) < 3 || mesh.active_slot().controllable().is_err() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        let slot_new = mesh.inner.active.load_full();
+        let slot_new = mesh.active_slot();
         let gen_new = slot_new.view().generation;
 
         let (old_bridge, old_id) = lock(&pending_reply).take().unwrap();
@@ -4669,8 +4729,8 @@ mod tests {
                 .await,
             ReconcileOutcome::Applied
         );
-        assert!(mesh.inner.active.load().same_slot(&slot_new));
-        assert_eq!(mesh.inner.active.load().view().generation, gen_new);
+        assert!(mesh.active_slot().same_slot(&slot_new));
+        assert_eq!(mesh.active_slot().view().generation, gen_new);
         mesh.stop().await;
         tracked.token.cancel();
         tracked.tracker.close();
@@ -4712,8 +4772,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while lock(&launch_holder).is_none() || mesh.inner.active.load().controllable().is_err()
-            {
+            while lock(&launch_holder).is_none() || mesh.active_slot().controllable().is_err() {
                 tokio::task::yield_now().await;
             }
         })
@@ -4791,7 +4850,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mesh.inner.active.load().controllable().is_err() {
+            while mesh.active_slot().controllable().is_err() {
                 tokio::task::yield_now().await;
             }
         })
@@ -4930,12 +4989,12 @@ mod tests {
             ReconcileOutcome::Applied
         );
         for _ in 0..10_000 {
-            if mesh.inner.active.load().controllable().is_ok() {
+            if mesh.active_slot().controllable().is_ok() {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert!(mesh.inner.active.load().controllable().is_ok());
+        assert!(mesh.active_slot().controllable().is_ok());
         let started = tokio::time::Instant::now();
         for _ in 0..5 {
             let st = mesh.status().await;
@@ -5028,7 +5087,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mesh.inner.active.load().controllable().is_err() {
+            while mesh.active_slot().controllable().is_err() {
                 tokio::task::yield_now().await;
             }
         })
@@ -5064,9 +5123,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while starts.load(Ordering::SeqCst) < 2
-                || mesh.inner.active.load().controllable().is_err()
-            {
+            while starts.load(Ordering::SeqCst) < 2 || mesh.active_slot().controllable().is_err() {
                 tokio::task::yield_now().await;
             }
         })
@@ -5087,7 +5144,7 @@ mod tests {
         // Part 2 (Blocking 6): stage candidate matching node-b (reuses slot_b), then runtime
         // set_exit_node changes current identity, then reconcile(candidate) must revoke old gen
         // BEFORE starting the fresh generation on slot_b.
-        let slot_b = mesh.inner.active.load_full();
+        let slot_b = mesh.active_slot();
         let gen_before = slot_b.view().generation;
         let staged_b = stage_spec(
             &mesh,
@@ -5113,16 +5170,16 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mesh.inner.active.load().controllable().is_err()
-                || mesh.inner.active.load().view().generation <= gen_before
+            while mesh.active_slot().controllable().is_err()
+                || mesh.active_slot().view().generation <= gen_before
             {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        let gen_mid = mesh.inner.active.load().view().generation;
-        assert!(mesh.inner.active.load().same_slot(&slot_b));
+        let gen_mid = mesh.active_slot().view().generation;
+        assert!(mesh.active_slot().same_slot(&slot_b));
         let staged_b3 =
             stage_spec(&mesh, cfg_b, PathBuf::from("/tmp/ts-q-b"), Vec::new(), None).await;
         assert!(staged_b3.slot().same_slot(&slot_b));
@@ -5133,16 +5190,16 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mesh.inner.active.load().controllable().is_err()
-                || mesh.inner.active.load().view().generation <= gen_mid
+            while mesh.active_slot().controllable().is_err()
+                || mesh.active_slot().view().generation <= gen_mid
             {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert!(mesh.inner.active.load().same_slot(&slot_b));
-        assert!(mesh.inner.active.load().view().generation > gen_mid);
+        assert!(mesh.active_slot().same_slot(&slot_b));
+        assert!(mesh.active_slot().view().generation > gen_mid);
 
         mesh.stop().await;
         tracked.token.cancel();
@@ -5221,7 +5278,7 @@ mod tests {
 
         gate.add_permits(1);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while lock(&bridges).is_empty() || !mesh.inner.active.load().is_phase_running() {
+            while lock(&bridges).is_empty() || !mesh.active_slot().is_phase_running() {
                 tokio::task::yield_now().await;
             }
         })
@@ -5288,7 +5345,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(5), async {
-            while mesh.inner.active.load().controllable().is_err() {
+            while mesh.active_slot().controllable().is_err() {
                 tokio::task::yield_now().await;
             }
         })
@@ -5388,13 +5445,13 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mesh.inner.active.load().controllable().is_err() {
+            while mesh.active_slot().controllable().is_err() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        let slot_before = mesh.inner.active.load_full();
+        let slot_before = mesh.active_slot();
         let gen_before = slot_before.view().generation;
         let bridge = lock(&bridge_holder).as_ref().unwrap().clone();
 
@@ -5406,7 +5463,7 @@ mod tests {
 
         // Transiently leave Running (NeedsLogin) on the SAME slot/generation before Go replies.
         bridge.event(Event::Login(&login_ready("https://reauth.example/1")));
-        assert!(mesh.inner.active.load().controllable().is_err());
+        assert!(mesh.active_slot().controllable().is_err());
 
         let (b, id) = lock(&pending).take().unwrap();
         b.control_reply(id, Ok("{}"));
@@ -5431,7 +5488,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         assert_eq!(
-            mesh.inner.active.load().view().generation,
+            mesh.active_slot().view().generation,
             gen_before,
             "committed exit_node identity across transient NeedsLogin must keep the same generation"
         );
@@ -5490,7 +5547,7 @@ mod tests {
             ReconcileOutcome::Applied
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while mesh.inner.active.load().controllable().is_err() {
+            while mesh.active_slot().controllable().is_err() {
                 tokio::task::yield_now().await;
             }
         })
@@ -5546,7 +5603,9 @@ mod tests {
                 let _ = slot.apply(SlotEvent::Adopt(Arc::new(FrozenClaims::default())));
             }
             slot.start_for_unit();
-            mesh.inner.active.store(slot.clone());
+            mesh.inner
+                .active
+                .store(Arc::new(ActiveAccounts::single((*slot).clone())));
             let attempt = slot
                 .declare_teardown(TeardownEvent::Admin {
                     target: ClosingTarget::Failed,
@@ -5619,10 +5678,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             while lock(&bridge_holder).is_none()
                 || !mesh
-                    .inner
-                    .active
-                    .load()
-                    .is_live_gen(mesh.inner.active.load().view().generation)
+                    .active_slot()
+                    .is_live_gen(mesh.active_slot().view().generation)
             {
                 tokio::task::yield_now().await;
             }
@@ -5630,7 +5687,7 @@ mod tests {
         .await
         .unwrap();
 
-        let slot = mesh.inner.active.load_full();
+        let slot = mesh.active_slot();
         let bridge = lock(&bridge_holder).as_ref().unwrap().clone();
         let (paused_tx, paused_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();

@@ -343,6 +343,78 @@ const SAMPLES: &[(&str, &str)] = &[
         "mesh.tailscale.routing-mark",
         "mesh: {tailscale: {enable: true, routing-mark: 6666}}",
     ),
+    (
+        "mesh.tailscale.auto-claim-ip",
+        "mesh: {tailscale: {enable: true, auto-claim-ip: false}}",
+    ),
+    (
+        "mesh.tailnets",
+        "mesh: {tailnets: [{id: work, enable: true}]}",
+    ),
+    (
+        "mesh.tailnets.id",
+        "mesh: {tailnets: [{id: other, enable: true}]}",
+    ),
+    (
+        "mesh.tailnets.outbound",
+        "mesh: {tailnets: [{id: work, enable: true, outbound: TAILSCALE-ALT}]}",
+    ),
+    (
+        "mesh.tailnets.enable",
+        "mesh: {tailnets: [{id: work, enable: true}]}",
+    ),
+    (
+        "mesh.tailnets.hostname",
+        "mesh: {tailnets: [{id: work, enable: true, hostname: laptop}]}",
+    ),
+    (
+        "mesh.tailnets.auth-key",
+        "mesh: {tailnets: [{id: work, enable: true, auth-key: tskey-auth-sample}]}",
+    ),
+    (
+        "mesh.tailnets.control-url",
+        "mesh: {tailnets: [{id: work, enable: true, control-url: \"https://a.test\"}]}",
+    ),
+    (
+        "mesh.tailnets.state-dir",
+        "mesh: {tailnets: [{id: work, enable: true, state-dir: ts-work}]}",
+    ),
+    (
+        "mesh.tailnets.ephemeral",
+        "mesh: {tailnets: [{id: work, enable: true, ephemeral: true}]}",
+    ),
+    (
+        "mesh.tailnets.accept-routes",
+        "mesh: {tailnets: [{id: work, enable: true, accept-routes: true}]}",
+    ),
+    (
+        "mesh.tailnets.auto-claim-ip",
+        "mesh: {tailnets: [{id: work, enable: true, auto-claim-ip: false}]}",
+    ),
+    (
+        "mesh.tailnets.exit-node",
+        "mesh: {tailnets: [{id: work, enable: true, exit-node: \"auto:any\"}]}",
+    ),
+    (
+        "mesh.tailnets.exit-node-allow-lan-access",
+        "mesh: {tailnets: [{id: work, enable: true, exit-node-allow-lan-access: true}]}",
+    ),
+    (
+        "mesh.tailnets.dialer-proxy",
+        "mesh: {tailnets: [{id: work, enable: true, dialer-proxy: DIRECT}]}",
+    ),
+    (
+        "mesh.tailnets.interface-name",
+        "mesh: {tailnets: [{id: work, enable: true, interface-name: en9}]}",
+    ),
+    (
+        "mesh.tailnets.routing-mark",
+        "mesh: {tailnets: [{id: work, enable: true, routing-mark: 6666}]}",
+    ),
+    (
+        "mesh.tailnets.inbound",
+        "mesh: {tailnets: [{id: work, enable: true, inbound: {tcp: [22]}}]}",
+    ),
     ("profile.store-selected", "profile: {store-selected: false}"),
     ("profile.store-fake-ip", "profile: {store-fake-ip: true}"),
 ];
@@ -370,6 +442,11 @@ const BASELINES: &[(&str, &str)] = &[
     ),
     ("mesh.tailscale.enable", ""),
     ("mesh.tailscale", "mesh: {tailscale: {enable: true}}"),
+    ("mesh.tailnets.enable", ""),
+    (
+        "mesh.tailnets.auto-claim-ip",
+        "mesh: {tailnets: [{id: work, enable: true}]}",
+    ),
 ];
 
 fn baseline(path: &str) -> &'static str {
@@ -470,10 +547,18 @@ fn every_unsupported_key_is_warned() {
                 other => failures.push(format!("{path}: not warned ({other:?})")),
             }
         }
-        let path = path(section, "no-such-key");
-        match loaded(&nested(&path, "true")) {
-            Ok((_, warnings)) if warnings.contains(&(path.clone(), "unknown_key")) => {}
-            other => failures.push(format!("{path}: not reported unknown ({other:?})")),
+        let (probe, expected) = if section == "mesh.tailnets" {
+            (
+                "mesh:\n  tailnets:\n    - id: a\n      no-such-key: true\n".to_string(),
+                "mesh.tailnets[0].no-such-key".to_string(),
+            )
+        } else {
+            let p = path(section, "no-such-key");
+            (nested(&p, "true"), p)
+        };
+        match loaded(&probe) {
+            Ok((_, warnings)) if warnings.contains(&(expected.clone(), "unknown_key")) => {}
+            other => failures.push(format!("{expected}: not reported unknown ({other:?})")),
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

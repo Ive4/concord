@@ -159,15 +159,29 @@ fn known_section_key(path: &[String], key: &str) -> Option<bool> {
 /// Reports the keys of `user`, the section `top`, and of the sections nested in it.
 fn section_warnings(report: &mut LoadReport, top: &str, user: &Map) {
     for (name, tiers) in keys::SECTIONS {
-        let mut parts = section_path(name);
+        let mut parts = section_path(name).peekable();
         if parts.next() != Some(top) {
             continue;
         }
-        let nested = parts.try_fold(user, |map, part| match map.get(part) {
-            Some(Value::Object(inner)) => Some(inner),
-            _ => None,
-        });
-        if let Some(map) = nested {
+        let mut current = Some(user);
+        while let Some(part) = parts.next() {
+            let Some(map) = current else {
+                break;
+            };
+            match map.get(part) {
+                Some(Value::Object(inner)) => current = Some(inner),
+                Some(Value::Array(items)) if parts.peek().is_none() => {
+                    for (index, item) in items.iter().enumerate() {
+                        if let Some(obj) = item.as_object() {
+                            section_user_keys(report, &format!("{name}[{index}]"), obj, tiers);
+                        }
+                    }
+                    current = None;
+                }
+                _ => current = None,
+            }
+        }
+        if let Some(map) = current {
             section_user_keys(report, name, map, tiers);
         }
     }

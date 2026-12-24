@@ -128,16 +128,21 @@ where
     }
 }
 
-/// `easytier://node`: the node answers from its overlay, as mihomo's `easyTierDNSClient` asks
-/// the outbound registered under that name.
+/// `easytier://node` or `ts://outbound`: the node answers from its overlay or tailnet.
 pub(crate) struct NodeClient {
+    scheme: &'static str,
     node: String,
     shared: Arc<crate::dialer::Shared>,
 }
 
 impl NodeClient {
-    pub(crate) fn new(node: &str, shared: Arc<crate::dialer::Shared>) -> Self {
+    pub(crate) fn new(
+        scheme: &'static str,
+        node: &str,
+        shared: Arc<crate::dialer::Shared>,
+    ) -> Self {
         NodeClient {
+            scheme,
             node: node.to_string(),
             shared,
         }
@@ -159,7 +164,7 @@ impl Client for NodeClient {
     }
 
     fn address(&self) -> String {
-        format!("easytier://{}", self.node)
+        format!("{}://{}", self.scheme, self.node)
     }
 }
 

@@ -2,7 +2,9 @@
 //! profile takes them from the profile; one that a host drives takes them from the host's
 //! request and from nothing else.
 
-use concord_common::mesh::InboundPorts;
+use std::collections::BTreeMap;
+
+use concord_common::mesh::{DEFAULT_TAILSCALE_ID, InboundPorts};
 use concord_config::general::General;
 use concord_config::{ConfigError, Profile};
 use concord_inbound::{HeldPort, held_ports};
@@ -18,8 +20,10 @@ mod tests;
 /// What an apply's request says about peer ports.
 #[derive(Default)]
 pub struct PeerAdmission {
-    /// The whole table of a host that drives the core. A core that owns its profile ignores it.
+    /// Legacy single-account table of a host that drives the core.
     pub host_ports: InboundPorts,
+    /// Per-account tables of a host that drives the core.
+    pub host_ports_by_id: BTreeMap<String, InboundPorts>,
     /// Keeps the global ports and LAN settings in force, as mihomo's reload without `force`
     /// does (`hub/executor/executor.go:186-204`).
     pub keep_listener_settings: bool,
@@ -28,13 +32,23 @@ pub struct PeerAdmission {
     pub host_controller: crate::accepted::ControllerPatch,
 }
 
+impl PeerAdmission {
+    pub(super) fn resolved_host_ports(&self) -> BTreeMap<String, InboundPorts> {
+        let mut out = self.host_ports_by_id.clone();
+        if !self.host_ports.is_empty() && !out.contains_key(DEFAULT_TAILSCALE_ID) {
+            out.insert(DEFAULT_TAILSCALE_ID.to_string(), self.host_ports.clone());
+        }
+        out
+    }
+}
+
 pub(super) enum Source<'a> {
     Profile,
-    Host(&'a InboundPorts),
+    Host(&'a BTreeMap<String, InboundPorts>),
 }
 
 impl Source<'_> {
-    pub(super) fn of(standalone: bool, host: &InboundPorts) -> Source<'_> {
+    pub(super) fn of(standalone: bool, host: &BTreeMap<String, InboundPorts>) -> Source<'_> {
         if standalone {
             Source::Profile
         } else {
@@ -42,22 +56,38 @@ impl Source<'_> {
         }
     }
 
-    pub(super) fn ports(&self, profile: &Profile) -> Result<InboundPorts, ConfigError> {
+    pub(super) fn ports(
+        &self,
+        profile: &Profile,
+    ) -> Result<BTreeMap<String, InboundPorts>, ConfigError> {
         match self {
-            Source::Profile => profile.mesh.inbound_ports(),
+            Source::Profile => profile.mesh.inbound_ports_by_account(),
             Source::Host(ports) => Ok((*ports).clone()),
         }
     }
 
-    pub(super) fn ignored(&self, profile: &Profile) -> Option<WarningView> {
-        let written = matches!(self, Source::Host(_)) && !profile.mesh.inbound.is_null();
-        written.then(|| {
-            WarningView::info(
+    pub(super) fn ignored(&self, profile: &Profile) -> Vec<WarningView> {
+        if !matches!(self, Source::Host(_)) {
+            return Vec::new();
+        }
+        let mut warnings = Vec::new();
+        if !profile.mesh.inbound.is_null() {
+            warnings.push(WarningView::info(
                 "host_owned_key",
                 "mesh.tailscale.inbound",
                 "the host sets this; the profile's value is ignored",
-            )
-        })
+            ));
+        }
+        for account in &profile.mesh.tailnets {
+            if !account.inbound.is_null() {
+                warnings.push(WarningView::info(
+                    "host_owned_key",
+                    format!("mesh.tailnets.{}.inbound", account.id),
+                    "the host sets this; the profile's value is ignored",
+                ));
+            }
+        }
+        warnings
     }
 }
 
@@ -70,8 +100,7 @@ pub(super) fn refuse_own_ports(
     general: &General,
     controller: &str,
 ) -> Result<(), Failure> {
-    let listed = &applied.peer_ports;
-    if listed.is_empty() || applied.mesh.is_none() {
+    if applied.peer_ports.is_empty() || applied.mesh.is_empty() {
         return Ok(());
     }
     let mut held = held_ports(&listen_spec(general), &applied.inbounds.listeners);
@@ -86,18 +115,28 @@ pub(super) fn refuse_own_ports(
     };
     held.extend(named("dns.listen", &applied.dns_listen, true));
     held.extend(named("external-controller", controller, false));
-    for holder in held {
-        let protocol = if holder.tcp && listed.tcp.contains(&holder.port) {
-            "tcp"
-        } else if holder.udp && listed.udp.contains(&holder.port) {
-            "udp"
-        } else {
+    for (id, listed) in &applied.peer_ports {
+        if listed.is_empty() {
             continue;
-        };
-        return Err(Failure::config_kept(ConfigError::new(format!(
-            "tailscale inbound {protocol} port {} is where this core's {} listens",
-            holder.port, holder.label
-        ))));
+        }
+        for holder in &held {
+            let protocol = if holder.tcp && listed.tcp.contains(&holder.port) {
+                "tcp"
+            } else if holder.udp && listed.udp.contains(&holder.port) {
+                "udp"
+            } else {
+                continue;
+            };
+            let prefix = if id == DEFAULT_TAILSCALE_ID {
+                "tailscale".to_string()
+            } else {
+                format!("tailscale ({id})")
+            };
+            return Err(Failure::config_kept(ConfigError::new(format!(
+                "{prefix} inbound {protocol} port {} is where this core's {} listens",
+                holder.port, holder.label
+            ))));
+        }
     }
     Ok(())
 }

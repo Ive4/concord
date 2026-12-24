@@ -158,3 +158,33 @@ async fn a_node_asked_for_the_joined_networks_own_lookup_is_barred_from_the_netw
         concord_common::mesh::TAILSCALE.as_bytes()
     );
 }
+
+#[tokio::test]
+async fn mesh_use_barred_blocks_every_mesh_outbound() {
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel =
+        Tunnel::with_udp_flows(table, LoopbackGuard::new(false), crate::test_tasks(), None);
+    let profile = concord_config::load_str("rules: ['MATCH,DIRECT']", &Default::default()).unwrap();
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        tunnel.inner(),
+        GateOutbound::direct(true),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile,
+    );
+    let outbounds = [Arc::from("TAILSCALE-WORK"), Arc::from("TAILSCALE-HOME")];
+    let env = runtime.outbounds.env();
+    let cx = concord_common::DialCx::new(&env, concord_common::Initiator::Other, None);
+    let barred = crate::flow::MeshUse::Barred
+        .admit(cx, &outbounds, "DIRECT")
+        .unwrap();
+    assert!(barred.admits("DIRECT").is_ok());
+    assert!(barred.admits("TAILSCALE-WORK").is_err());
+    assert!(barred.admits("TAILSCALE-HOME").is_err());
+    let cx2 = concord_common::DialCx::new(&env, concord_common::Initiator::Other, None);
+    assert!(
+        crate::flow::MeshUse::Barred
+            .admit(cx2, &outbounds, "TAILSCALE-HOME")
+            .is_err()
+    );
+}

@@ -205,6 +205,11 @@ impl Claims {
         self.search.iter().map(complete).filter(held).collect()
     }
 
+    pub fn has_host(&self, host: &str) -> bool {
+        let host = name_key(host);
+        !host.is_empty() && self.hosts.contains(host.as_ref())
+    }
+
     pub fn name(&self, host: &str) -> bool {
         let host = name_key(host);
         let host = host.as_ref();
